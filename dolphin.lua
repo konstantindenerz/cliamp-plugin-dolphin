@@ -273,7 +273,8 @@ end
 local theme, theme_changed = "sunset", false
 
 -- Time of the last render. Other visualizers bind the same key, so it only
--- counts while the dolphins are on screen.
+-- counts while the dolphins are on screen. destroy runs when cliamp switches
+-- to another visualizer and clears it.
 local shown_at = -huge
 
 do
@@ -3355,6 +3356,10 @@ function p:init()
 	text_rows, text_cols = nil, nil
 	last_at, last_frame, backlog, dirty = nil, nil, 0, true
 	slow_draws, fast_draws = 0, 0
+end
+
+function p:destroy()
+	shown_at = -huge
 end
 
 function p:render(bands, frame, rows, cols)

@@ -215,6 +215,21 @@ func TestThemeKey(t *testing.T) {
 	if len(h.said) > 0 {
 		t.Errorf("a press switched the theme while the dolphins were not on screen: %q", h.said)
 	}
+	// Right after switching to another visualizer, too.
+	h = load(t, nil)
+	h.tick(music(groove, 0, 1), 12, 60, tick)
+	h.leave()
+	h.press("ctrl+t")
+	if len(h.said) > 0 {
+		t.Errorf("a press right after leaving the dolphins switched their theme: %q", h.said)
+	}
+	// Back on screen, the key works again.
+	h.restart(12, 60)
+	h.tick(music(groove, 0, 1), 12, 60, tick)
+	h.press("ctrl+t")
+	if len(h.said) != 1 {
+		t.Errorf("after coming back, a press gave %q", h.said)
+	}
 
 	// The pick survives a restart.
 	store := map[string]lua.LValue{}
