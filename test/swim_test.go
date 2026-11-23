@@ -323,8 +323,8 @@ func TestPace(t *testing.T) {
 	}
 }
 
-// The pod stays above the display at the bottom of the panel.
-func TestAboveHud(t *testing.T) {
+// The pod stays above the bottom of the panel.
+func TestAboveFloor(t *testing.T) {
 	t.Parallel()
 	for _, size := range []struct{ rows, cols int }{{10, 80}, {34, 110}} {
 		t.Run(fmt.Sprintf("%dx%d", size.rows, size.cols), func(t *testing.T) {
@@ -339,15 +339,15 @@ func TestAboveHud(t *testing.T) {
 					deepest = max(deepest, d.y-floor)
 					if d.y > floor+2 {
 						if bad++; bad <= 5 {
-							t.Errorf("%.2f s: dolphin %d at y %.1f, the display starts at %.1f",
+							t.Errorf("%.2f s: dolphin %d at y %.1f, the floor is at %.1f",
 								float64(i)*tick, n+1, d.y, floor)
 						}
 					}
 				}
 			}
-			t.Logf("deepest head %.1f units from the display", deepest)
+			t.Logf("deepest head %.1f units from the floor", deepest)
 			if bad > 5 {
-				t.Errorf("%d times in the display in all", bad)
+				t.Errorf("%d times below the floor in all", bad)
 			}
 		})
 	}

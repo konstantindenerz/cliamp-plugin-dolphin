@@ -2,19 +2,15 @@
 
 A music visualizer plugin for [cliamp](https://github.com/bjarneo/cliamp): a pod of dolphins at the water line, like the dolphin screens of old car stereos. It is drawn with Braille dots, sky and sea are a background tint behind them.
 
-The panel shows the sea from the side, half sky and half water, with a striped sunset sun on the horizon and a neon grid for the floor of the sea. The camera travels right all the time, and the clouds, the islands on the horizon with their palms, the waves, the bubbles, the streaks in the water and the lines of the grid pass by at their own speed. The pod has depth: one large dolphin in front, swimming deep, and smaller ones further back close under the surface. They swim along with the camera:
+The camera travels along the water line past clouds, islands with palms, a striped sunset sun and a neon grid on the floor of the sea. Three dolphins of different size swim at different depths; their bodies follow the path of their heads, so they arch through a leap by themselves.
 
-- their flukes beat in step with the beat. Faster music makes everything that passes by faster: the camera, the waves, the grid and the dolphins through the water
-- on every fourth beat the next dolphin leaps, timed so it breaks the surface on the beat and lands on one
-- the scene moves on the beat: every beat brings the floor one line closer and gives the camera a small shove that eases out before the next. The water line heaves, the sun and the grid light up, and the stripes of the sun move on a step. The picture itself stays still. Slow music like lo-fi drives all of it gently, fast music hard
-- a snare lights up the spray and the far edge of the grid
-- a hi-hat makes the glitter under the sun and the light on the backs of the dolphins flash
-- the water line follows the spectrum, bass on the left and highs on the right, and the reflection of the sun is the equalizer of a car stereo: one broken line per band, as long as the band is loud
-- in a break the camera and the grid slow down and the pod dives and glides. When the music builds up again they hop on every beat
-- the lines of the grid across the floor bend with the spectrum
-- a drop makes all of them leap, one an eighth of a beat after the other, and the middle-sized one turns a somersault. The sun flares, the whole surface throws up spray and the scene turns to the drop color for a few seconds
-
-The body of a dolphin is a chain of joints that follows the path of its head, so it arches through a leap by itself. In the air a dolphin goes faster through the water, so even a high leap is a wide arc and not a hairpin the body would fold over. The big one in front keeps its speed into the water, goes straight down to its depth and levels out there in one curve. Above the water a dolphin is bright and warm, under it cooler and a little wavy. Each one has a soft glow behind it, and the scene stays out of the dolphins, so they are clean against the waves and the grid.
+- The flukes beat on the beat, and faster music moves everything faster.
+- Every fourth beat the next dolphin leaps, timed to break the surface on the beat.
+- Every beat pushes the camera and brings the grid one line closer; the water line heaves.
+- Snares light up the spray and the far edge of the grid, hi-hats the glitter under the sun.
+- The water line follows the spectrum, and the reflection of the sun is a car stereo equalizer.
+- In a break the pod dives and glides; when the music builds up again they hop on every beat.
+- On a drop all of them leap, the middle one turns a somersault, and the scene turns to the drop color.
 
 ## Install
 
@@ -70,8 +66,6 @@ theme_key = "ctrl+t"
 delay_ms = 0
 # How strongly the beat shows: 0 is off, 2 is double.
 pulse = 1
-# The display of a car stereo at the bottom: spectrum, tempo, drop light.
-hud = "off"
 ```
 
 To build your own theme, override any of these colors. The values here are the ones of `sunset`:

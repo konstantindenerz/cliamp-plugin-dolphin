@@ -1,6 +1,4 @@
--- Dolphin: a pod of dolphins at the waterline, drawn with Braille dots.
--- The camera travels along with them. Their flukes beat on the beat, one of
--- them leaps on every downbeat, and on a drop all of them leap at once.
+-- Dolphin: a pod of dolphins at the water line, drawn with Braille dots.
 
 local p = plugin.register({
 	name = "Dolphin",
@@ -10,17 +8,14 @@ local p = plugin.register({
 	permissions = { "keymap" }, -- for the theme key
 })
 
-local abs, floor, max, min = math.abs, math.floor, math.max, math.min
+local abs, floor, ceil, max, min = math.abs, math.floor, math.ceil, math.max, math.min
 local sin, cos, exp, sqrt = math.sin, math.cos, math.exp, math.sqrt
 local atan2 = math.atan2 or math.atan
 local pi, huge = math.pi, math.huge
 local TAU = 2 * pi
 
 local BANDS = 10
-
--- Simulation step in seconds. Independent of how often cliamp calls render.
-local TICK = 0.025
-
+local TICK = 0.025 -- s per step of the simulation, whatever cliamp's frame rate
 local SILENCE_STOP = 0.5 -- s of silence before the pod stops leaping
 local FLUX_LEN = 240 -- ticks of onset history the tempo is read from (6 s)
 
@@ -28,23 +23,32 @@ local function clamp(v, lo, hi)
 	return v < lo and lo or v > hi and hi or v
 end
 
--- cliamp only strips a trailing "# comment" from quoted values, so config
--- values are parsed by their leading part and the rest is ignored.
-local function conf_num(key, default, lo, hi)
-	local n = tonumber((p:config(key) or ""):match("^%s*([%d.]+)") or "")
+-- Smoothing factor of one tick, for a rate per second or a time constant.
+local function per_tick(rate)
+	return 1 - exp(-rate * TICK)
+end
+
+local function ease(tau)
+	return 1 - exp(-TICK / tau)
+end
+
+-- tostring in case cliamp hands over a TOML number. It strips a trailing
+-- "# comment" only from quoted values, so values are read by their start.
+local function cfg(k, default)
+	return tostring(p:config(k) or default or "")
+end
+
+local function conf_num(k, default, lo, hi)
+	local n = tonumber(cfg(k):match("^%s*([%d.]+)") or "")
 	return max(lo, min(hi, n or default))
 end
 
--- Themes and colors ------------------------------------------------------
+-- Colors -----------------------------------------------------------------
 
 local RESET = "\27[0m"
 
--- A color is packed into one number, each channel rounded to a step of 4,
--- so close shades share their escape sequence. FG and BG cache those.
--- Keyed by k + 0.5: gopher-lua grows the array part of a table up to a
--- whole number key, and keys go up to 262143.
-local FG, BG = {}, {}
-
+-- A color is packed into 6 bits per channel, so close shades share one
+-- escape sequence.
 local function key(r, g, b)
 	-- 255 / 4 rounds up to 64, which would spill into the next channel.
 	r, g, b =
@@ -61,183 +65,72 @@ local function channels(k)
 	return min(255, floor(r * 4.05)), min(255, floor(g * 4.05)), min(255, floor(b * 4.05))
 end
 
-local function fg(k)
-	local code = FG[k + 0.5]
-	if not code then
-		code = string.format("\27[38;2;%d;%d;%dm", channels(k))
-		FG[k + 0.5] = code
+-- Cached escape sequences by key. Keyed by k + 0.5: gopher-lua grows the
+-- array part of a table up to an integer key, and keys go up to 262143.
+local function escapes(format)
+	local cache = {}
+	return function(k)
+		local code = cache[k + 0.5]
+		if not code then
+			code = string.format(format, channels(k))
+			cache[k + 0.5] = code
+		end
+		return code
 	end
-	return code
 end
 
-local function bg(k)
-	local code = BG[k + 0.5]
-	if not code then
-		code = string.format("\27[48;2;%d;%d;%dm", channels(k))
-		BG[k + 0.5] = code
-	end
-	return code
-end
+local fg, bg = escapes("\27[38;2;%d;%d;%dm"), escapes("\27[48;2;%d;%d;%dm")
 
--- Mixes two colors given as {r, g, b}.
+-- Colors as {r, g, b}.
 local function mix(a, b, t)
 	return { a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t }
 end
 
--- The colors of the theme in use, as {r, g, b}, and its sun.
-local C = {}
-local sun_style = "stripes"
+local function mix_key(a, b, t)
+	return key(a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t)
+end
 
-local THEMES, THEME_ORDER, find_theme, apply_theme
+-- Themes -----------------------------------------------------------------
+
+-- The order the theme key cycles through, and of the columns below.
+local THEME_ORDER = { "sunset", "night", "lagoon", "tokyonight", "catppuccin", "gruvbox", "kode" }
+local THEMES = {}
+local C = {} -- the colors of the theme in use
+local sun_style = "stripes"
+local find_theme, apply_theme
 
 do
-	local KEYS = {
-		"sky",
-		"horizon",
-		"sun",
-		"sun2",
-		"sea",
-		"deep",
-		"dolphin",
-		"belly",
-		"foam",
-		"hot",
-		"drop",
-		"back",
-		"grid",
+	local TITLES = { "Sunset", "Night", "Lagoon", "Tokyo Night", "Catppuccin", "Gruvbox", "Kode" }
+	-- stripes: bands that open towards the bottom; moon: a moon and stars.
+	local STYLES = { "stripes", "moon", "plain", "stripes", "stripes", "stripes", "stripes" }
+	-- back is the terminal background the theme is made for.
+	local COLORS = {
+		--        sunset night  lagoon tokyo  catppu gruvbx kode
+		sky =     "1e0b45 040a1f 1468b8 16161e 181825 1d2021 140c2c",
+		horizon = "ff7a59 1f3f78 a6ecff bb9af7 cba6f7 d65d0e 9375ee",
+		sun =     "ffd36b eef3ff fff6c2 e0af68 f9e2af fabd2f deee75",
+		sun2 =    "ff4f8b b9c8ff ffc95c f7768e f38ba8 fb4934 ee75d2",
+		sea =     "3b1f73 0f2852 1bb3c4 24283b 313244 3c3836 1d6b5a",
+		deep =    "060c24 020611 032c40 0f0f17 11111b 1d2021 02120e",
+		dolphin = "9fb6dd 8aa6d4 2f5a78 7dcfff 89dceb 83a598 8fd8c0",
+		belly =   "eef3ff dfe9ff e2f8ff c0caf5 cdd6f4 ebdbb2 f0fff9",
+		foam =    "c9f6ff bfe6ff ffffff c0caf5 cdd6f4 ebdbb2 c8f5e6",
+		hot =     "ffffff ffffff ffffff ffffff ffffff fbf1c7 ffffff",
+		drop =    "62f7ff b38cff ff5fa8 9ece6a a6e3a1 b8bb26 deee75",
+		back =    "0a0612 02040a 001018 1a1b26 1e1e2e 282828 000000",
+		grid =    "ff4fd8 4f8bff ffffff bb9af7 f5c2e7 fe8019 9375ee",
 	}
-
-	-- back is the terminal background the theme is made for, grid the neon
-	-- floor of the sea. style is the
-	-- sun: a disc with bands that open towards the bottom, a moon with
-	-- stars, or a plain disc.
-	THEMES = {
-		sunset = {
-			title = "Sunset",
-			style = "stripes",
-			sky = "1e0b45",
-			horizon = "ff7a59",
-			sun = "ffd36b",
-			sun2 = "ff4f8b",
-			sea = "3b1f73",
-			deep = "060c24",
-			dolphin = "9fb6dd",
-			belly = "eef3ff",
-			foam = "c9f6ff",
-			hot = "ffffff",
-			drop = "62f7ff",
-			back = "0a0612",
-			grid = "ff4fd8",
-		},
-		night = {
-			title = "Night",
-			style = "moon",
-			sky = "040a1f",
-			horizon = "1f3f78",
-			sun = "eef3ff",
-			sun2 = "b9c8ff",
-			sea = "0f2852",
-			deep = "020611",
-			dolphin = "8aa6d4",
-			belly = "dfe9ff",
-			foam = "bfe6ff",
-			hot = "ffffff",
-			drop = "b38cff",
-			back = "02040a",
-			grid = "4f8bff",
-		},
-		lagoon = {
-			title = "Lagoon",
-			style = "plain",
-			sky = "1468b8",
-			horizon = "a6ecff",
-			sun = "fff6c2",
-			sun2 = "ffc95c",
-			sea = "1bb3c4",
-			deep = "032c40",
-			dolphin = "2f5a78",
-			belly = "e2f8ff",
-			foam = "ffffff",
-			hot = "ffffff",
-			drop = "ff5fa8",
-			back = "001018",
-			grid = "ffffff",
-		},
-		tokyonight = {
-			title = "Tokyo Night",
-			style = "stripes",
-			sky = "16161e",
-			horizon = "bb9af7",
-			sun = "e0af68",
-			sun2 = "f7768e",
-			sea = "24283b",
-			deep = "0f0f17",
-			dolphin = "7dcfff",
-			belly = "c0caf5",
-			foam = "c0caf5",
-			hot = "ffffff",
-			drop = "9ece6a",
-			back = "1a1b26",
-			grid = "bb9af7",
-		},
-		catppuccin = {
-			title = "Catppuccin",
-			style = "stripes",
-			sky = "181825",
-			horizon = "cba6f7",
-			sun = "f9e2af",
-			sun2 = "f38ba8",
-			sea = "313244",
-			deep = "11111b",
-			dolphin = "89dceb",
-			belly = "cdd6f4",
-			foam = "cdd6f4",
-			hot = "ffffff",
-			drop = "a6e3a1",
-			back = "1e1e2e",
-			grid = "f5c2e7",
-		},
-		gruvbox = {
-			title = "Gruvbox",
-			style = "stripes",
-			sky = "1d2021",
-			horizon = "d65d0e",
-			sun = "fabd2f",
-			sun2 = "fb4934",
-			sea = "3c3836",
-			deep = "1d2021",
-			dolphin = "83a598",
-			belly = "ebdbb2",
-			foam = "ebdbb2",
-			hot = "fbf1c7",
-			drop = "b8bb26",
-			back = "282828",
-			grid = "fe8019",
-		},
-		kode = {
-			title = "Kode",
-			style = "stripes",
-			sky = "140c2c",
-			horizon = "9375ee",
-			sun = "deee75",
-			sun2 = "ee75d2",
-			sea = "1d6b5a",
-			deep = "02120e",
-			dolphin = "8fd8c0",
-			belly = "f0fff9",
-			foam = "c8f5e6",
-			hot = "ffffff",
-			drop = "deee75",
-			back = "000000",
-			grid = "9375ee",
-		},
-	}
-	-- The order the theme key cycles through.
-	THEME_ORDER = { "sunset", "night", "lagoon", "tokyonight", "catppuccin", "gruvbox", "kode" }
+	for i, name in ipairs(THEME_ORDER) do
+		local t = { title = TITLES[i], style = STYLES[i] }
+		for k, row in pairs(COLORS) do
+			t[k] = row:sub(7 * i - 6, 7 * i - 1)
+		end
+		THEMES[name] = t
+	end
 
 	-- "Tokyo Night", "tokyo-night" and "tokyonight" all match, and so does a
-	-- name with a suffix like "catppuccin-mocha". Without a match it returns
-	-- nil and the normalized name.
+	-- suffix like "catppuccin-mocha". Without a match it returns nil and the
+	-- normalized name.
 	function find_theme(name)
 		name = (name or ""):lower():match("^[%w%s_%-]*"):gsub("[^%w]", "")
 		if THEMES[name] then
@@ -255,37 +148,35 @@ do
 		return { tonumber(hex:sub(1, 2), 16), tonumber(hex:sub(3, 4), 16), tonumber(hex:sub(5, 6), 16) }
 	end
 
-	-- Every color can be overridden in the config as "#rrggbb", the # may be
-	-- left out. The space ends a value that has nothing after it.
+	-- The config can override any color as "#rrggbb", the # optional. The
+	-- appended space ends a value with nothing after it.
 	function apply_theme(name)
 		local def = THEMES[name]
-		for _, k in ipairs(KEYS) do
-			local hex = ((p:config(k) or "") .. " "):match("^%s*#?(%x%x%x%x%x%x)%X")
+		for k in pairs(COLORS) do
+			local hex = (cfg(k) .. " "):match("^%s*#?(%x%x%x%x%x%x)%X")
 			C[k] = rgb(hex or def[k])
 		end
 		sun_style = def.style
 	end
 end
 
--- The theme key saves its pick in the store, together with the theme the
--- config named at that time. On the next start the pick wins as long as the
--- config still names the same theme, so whichever changed last counts.
+-- The theme key stores its pick together with the theme the config named
+-- then. The pick only wins on the next start while the config still names
+-- that theme, so whichever changed last counts.
 local theme, theme_changed = "sunset", false
 
--- Time of the last render. Other visualizers bind the same key, so it only
--- counts while the dolphins are on screen. destroy runs when cliamp switches
--- to another visualizer and clears it.
+-- Time of the last render. Other visualizers may bind the same key, so it
+-- only counts while the dolphins are on screen. destroy resets it.
 local shown_at = -huge
 
 do
-	local cfg_theme = p:config("theme") or ""
+	local cfg_theme = cfg("theme")
 	local saved = cliamp.store.get("theme")
 	if type(saved) == "string" and THEMES[saved] and cliamp.store.get("config") == cfg_theme then
 		theme = saved
 	else
 		if saved ~= nil then
-			-- The config changed since. Drop the pick, or it comes back when
-			-- the config is set back to the old theme.
+			-- Or the pick comes back once the config names the old theme again.
 			cliamp.store.clear()
 		end
 		local found, unknown = find_theme(cfg_theme)
@@ -305,11 +196,10 @@ do
 		cliamp.message("Dolphin: " .. THEMES[name].title)
 	end
 
-	-- theme_key = "off" leaves the key unbound.
-	local bound = (p:config("theme_key") or "ctrl+t"):lower():match("^%s*([%w+_%-]*)")
+	local bound = cfg("theme_key", "ctrl+t"):lower():match("^%s*([%w+_%-]*)")
 	if bound ~= "" and bound ~= "off" then
 		local ok, err = p:bind(bound, "Next theme", function()
-			-- A paused or stopped player renders every 1.5 s.
+			-- A paused player renders every 1.5 s.
 			if os.clock() - shown_at > 3 then
 				return
 			end
@@ -324,10 +214,10 @@ do
 		end
 	end
 
-	-- cliamp plugins call "Dolphin" theme [name]. The shell splits
-	-- "Tokyo Night" into two arguments.
+	-- cliamp plugins call Dolphin theme [name]. The shell splits "Tokyo
+	-- Night" into two arguments.
 	p:command("theme", function(args)
-		local name = find_theme(table.concat(args, " "))
+		local name = find_theme(table.concat(args or {}, " "))
 		if name then
 			set_theme(name)
 			return THEMES[name].title
@@ -340,19 +230,12 @@ do
 	end)
 end
 
--- delay_ms holds the bands back, for a cliamp that hands plugins the audio
--- before it is heard. In ticks, one second at most.
-local DELAY = floor(conf_num("delay_ms", 0, 0, 1000) / (TICK * 1000) + 0.5)
-
--- pulse scales how much of the beat shows: 0 is off, 2 is double.
-local PULSE = conf_num("pulse", 1, 0, 2)
-
+-- For a cliamp that hands plugins the audio before it is heard.
+local DELAY = floor(conf_num("delay_ms", 0, 0, 1000) / (TICK * 1000) + 0.5) -- in ticks
+local PULSE = conf_num("pulse", 1, 0, 2) -- how much of the beat shows: 0 off, 2 double
 local POD = 3
--- The display of a car stereo at the bottom is off unless asked for: the
--- floor of the sea makes better use of the room.
-local HUD = (p:config("hud") or ""):lower():match("^%s*on") ~= nil
 
--- State -----------------------------------------------------------------
+-- State ------------------------------------------------------------------
 
 local s
 
@@ -370,31 +253,25 @@ local function hash(i, slot)
 	return x - floor(x)
 end
 
--- The scene is laid out in units: SCENE_H of them from the top of the sky
--- to the floor of a tall panel, HORIZON of them down to the water line.
--- resize sets how many dots a unit is and which part of the scene the
--- panel shows: x from 0 to scene_w, y from view_top to sea_floor. A flat
--- panel zooms in on the water line.
+-- The scene is laid out in units: SCENE_H from the top of the sky to the
+-- floor of a tall panel, the water line at HORIZON. resize sets the dots
+-- per unit and the part of the scene the panel shows: x from 0 to
+-- scene_w, y from view_top to sea_floor. A flat panel zooms in on the
+-- water line.
 local SCENE_H, HORIZON = 136, 54
 local unit, scene_w, view_top, view_h, sea_floor = 1, 220, 0, SCENE_H, SCENE_H
 
--- A dolphin is LEN units long, its spine NODES joints. The body follows the
--- path its head took, so it bends through a leap by itself.
-local LEN, NODES = 54, 17
--- The floor: depth from the camera to the far edge, and the lines across it.
--- It moves one line closer on every beat.
-local GRID_FAR, GRID_LINES = 7, 9
+local LEN, NODES = 54, 17 -- length of a dolphin in units, joints of its spine
+local GRID_FAR, GRID_LINES = 7, 9 -- depth of the floor, lines across it
 local GRID_STEP = (GRID_FAR - 1) / GRID_LINES
 local TRAIL = 160 -- ticks of the path of the head that are kept
 -- The pod swims through the water at V_VIS units/s, whatever the camera
--- does. It sets which way the dolphins point: a dolphin that falls back on
--- the panel still swims forward.
+-- does. That sets which way they point: one that falls back on the panel
+-- still swims forward.
 local V_VIS = 28
 
--- The pod from near to far. The one in front is large and swims deep, the
--- ones behind are small and swim close under the surface, so the picture
--- has depth. ORDER says which of them swims where, from left to right: the
--- large one a bit left of the middle, the others around it.
+-- From near to far: the large one in front swims deep, the small ones close
+-- under the surface. ORDER places them from left to right.
 local SIZES = { 1.8, 1.1, 0.68 }
 local ORDER = { 2, 1, 3 }
 
@@ -402,9 +279,17 @@ local function size_of(i)
 	return SIZES[ORDER[i]]
 end
 
+local function locked()
+	return s.beat > 0 and s.confidence >= 0.5
+end
+
+-- The beat is read in one octave; fast music moves on half of it.
+local function beat_len()
+	return s.fast and s.beat / 2 or s.beat
+end
+
 -- Where the head of dolphin i of n swims on the panel. They overlap a bit,
--- since they swim at different depths, and the pod stays together on a
--- wide panel instead of spreading out.
+-- and the pod stays together on a wide panel.
 local function slot_x(i, n, width)
 	width = width or scene_w
 	local gaps, at = 0, 0
@@ -419,8 +304,7 @@ local function slot_x(i, n, width)
 	return width * 0.47 + (at - gaps / 2) * scale + LEN * size_of(i) / 2
 end
 
--- Lays the path out straight behind the head, as if it had been swimming
--- level for a while.
+-- Lays the path out straight behind the head.
 local function straighten(d)
 	local step = V_VIS * TICK
 	local x, y = d.x + s.vis + d.ahead, d.y
@@ -430,28 +314,54 @@ local function straighten(d)
 	end
 end
 
+-- Walks the path of d back from the head and puts a point every step
+-- units into xs, ys, from index 2 up to n. Returns the next free index
+-- and the end of the path.
+local function walk(d, step, n, xs, ys)
+	local tx, ty, i = d.trail_x, d.trail_y, d.head
+	local px, py = tx[i], ty[i]
+	xs[1], ys[1] = px, py
+	local k, need, walked = 2, step, 0
+	for _ = 1, TRAIL - 1 do
+		if k > n then
+			break
+		end
+		local j = (i - 2) % TRAIL + 1
+		local qx, qy = tx[j], ty[j]
+		local dx, dy = qx - px, qy - py
+		local dl = sqrt(dx * dx + dy * dy)
+		while k <= n and walked + dl >= need do
+			local f = dl > 0 and (need - walked) / dl or 0
+			xs[k], ys[k] = px + dx * f, py + dy * f
+			k, need = k + 1, need + step
+		end
+		walked, px, py, i = walked + dl, qx, qy, j
+	end
+	return k, px, py
+end
+
 local function new_dolphin(i)
 	local d = {
 		i = i,
 		x = slot_x(i, POD), -- head on the panel, in units
 		y = HORIZON + 8 + (size_of(i) - 0.5) * 28 + hash(i, 4) * 3,
-		vx = 0, -- on the panel; the water passes by at V_VIS on top of that
-		ahead = 0, -- how much further it got through the water than V_VIS
-		ahead_v = 0, -- and how fast, to stretch a leap into a wide arc
+		vx = 0, -- on the panel; the water passes at vis_v on top of that
+		ahead = 0, -- how much further it got through the water than vis
+		ahead_v = 0,
 		vy = 0,
 		h = 0, -- heading as drawn, 0 is facing right
-		mode = "swim", -- "prep" before a leap, then "rise", "air" and for a big one "dive"
-		phase = hash(i, 2) * TAU, -- of the slow up and down while it swims
+		mode = "swim", -- then "prep", "rise", "air" and for a big one "dive"
+		phase = hash(i, 2) * TAU, -- of the slow up and down
 		tail = hash(i, 3) * TAU, -- of the stroke of the flukes
 		amp = 0.22, -- of the stroke, in rad at the tail
-		bias = 0, -- its place moves to where it landed and then back
+		bias = 0, -- its place moves to where it landed, then back
 		above = false,
 		size = size_of(i),
 		wake = 0,
 		head = TRAIL, -- newest entry of the trail
 		trail_x = filled(TRAIL, 0), -- the path of the head, in the water
 		trail_y = filled(TRAIL, 0),
-		ghost_x = {}, -- the back as it was drawn last, for the afterimage
+		ghost_x = {}, -- the back as drawn last, for the afterimage
 		ghost_y = {},
 		ghost_n = 0,
 	}
@@ -462,130 +372,115 @@ end
 
 local function reset()
 	s = {
-		clock = 0, -- s of playback; stands still while paused
-		time = 0, -- s of everything, also pauses
+		clock = 0, -- s of playback
+		time = 0, -- s of animation; runs on for a moment in a pause
 		loud = 0, -- overall level, smoothed, 0..1
 		playing = false,
-		-- In a pause the water holds its breath. hush is how fast time
-		-- still runs, from 1 down to 0; slow is the time it has to run.
-		hush = 1,
-		slow = 0,
+		hush = 1, -- how fast time still runs in a pause, 1 down to 0
+		slow = 0, -- time it still has to run
 		mute = 0, -- s left in which hits are ignored
 		has_prev = false,
 
-		-- Tempo. flux is a ring of the onset strength per tick, the newest
-		-- at flux_head. beat is the period in s (0 = none yet), beat_at the
-		-- time of a beat. rival is a period that may take over, rival_count
-		-- how many checks in a row it has won.
+		-- Tempo: flux is a ring of onset strength per tick, newest at
+		-- flux_head. beat is the period in s, 0 for none yet, beat_at the
+		-- time of one. rival is a period that may take over.
 		flux = filled(FLUX_LEN, 0),
 		flux_head = FLUX_LEN,
+		kflux = filled(FLUX_LEN, 0),
 		since_tempo = 0, -- ticks
 		beat = 0,
 		beat_at = 0,
 		confidence = 0, -- 0..1
 		rival = 0,
 		rival_count = 0,
-		beats = 0, -- beats so far, for the weak strokes
+		slow_count = 0,
+		tempo_level = 0,
+		beats = 0,
+		-- Twice as fast as read: half the beat repeats about as well as the
+		-- beat. pace is how fast it feels, 1 at 124 BPM.
+		fast = false,
+		half_fit = 0,
+		pace = 1,
 
-		-- Slow averages of the top three bands and of all of them. Music
-		-- with hardly any highs, like lo-fi, counts as calm.
+		-- Music with hardly any highs, like lo-fi, counts as calm.
 		avg_top = 0,
 		avg_all = 0,
 		calm = false,
 
-		-- Drops: a short energy average against a long one.
+		-- Drops: a short energy average against a long one. swell is how loud
+		-- this part of the track is, -1..1, low how long it has been quiet.
 		energy_fast = 0,
 		energy_slow = 0,
-		drop_at = -huge,
-		drop = 0, -- envelope, 0..1
-		-- A mid average against a very long one: how loud this part of the
-		-- track is, -1 to 1. low is how long it has been clearly quieter.
 		energy_mid = 0,
 		energy_long = 0,
+		drop_at = -huge,
+		drop = 0, -- envelope, 0..1
 		swell = 0,
 		low = 0,
-		loud_part = false, -- the mid average is up, until it falls back
+		loud_part = false,
 		burst = 0, -- strokes left of the drop
 		heard = 0, -- s of sound since the last silence
 		quiet = SILENCE_STOP, -- s of silence
 
-		-- thump is the pulse of the beat and snap that of the snare: both
-		-- jump on a hit and decay right away. predicted_at is the last beat
-		-- that came from the tempo instead of a kick.
+		-- thump and snap jump on a kick and a snare and decay right away.
 		thump = 0,
 		snap = 0,
 		predicted_at = -huge,
 		beat_phase = 0,
-		phase = 0, -- part of the beat since the last one, 0..1
 
-		-- Beats the scene moves on. Each one owes the camera and the floor
-		-- a step, paid off quickly, so they move in a push per beat. env is
-		-- the punch of the last one, lock how sure the beats are.
+		-- Every beat owes the camera and the floor a step, paid off quickly,
+		-- so they move in a push per beat.
 		pulse_at = -huge,
 		pulse_amp = 0,
 		pulse_p = 0.5, -- s to the next one
 		pending = false,
-		env = 0,
+		env = 0, -- punch of the last one
 		kick = 0, -- the beat as the picture shows it, 0..1.5
 		drive = 0.5, -- how hard the music drives the scene, 0.15 for lo-fi to 1
-		lock = 0,
+		lock = 0, -- how sure the beats are
 		cam_owed = 0,
 		grid_owed = 0,
-		speed = 20, -- how fast the camera moves right now
-		slow_count = 0,
-		tempo_level = 0,
-		kflux = filled(FLUX_LEN, 0),
+		speed = 20, -- of the camera right now
 
 		kick_at = -huge,
 		snare_at = -huge,
 		hat_count = 0,
 		hat_at = -huge,
 		hat_strength = 0,
-		-- The beat is read in one octave, so 174 BPM comes out as 87. fast
-		-- is set when half the beat repeats about as well as the beat: the
-		-- music is twice as fast as read. pace is how fast it feels, 1 at
-		-- 124 BPM, and moves the whole scene.
-		fast = false,
-		half_fit = 0,
-		pace = 1,
 
-		-- Range of each band. Starts inverted, so the first frame sets it.
+		-- Range of each band, inverted so the first frame sets it.
 		band_min = filled(BANDS, 1),
 		band_max = filled(BANDS, 0),
 		level = filled(BANDS, 0), -- each band within its range, smoothed
-		peak = filled(BANDS, 0), -- and its peak, for the display
 		prev = filled(BANDS, 0),
 		typical = { 0, 0, 0 }, -- usual hit strength per drum
 		delay_ring = {}, -- the bands of the last DELAY ticks
 		delay_at = 0,
 		delayed = filled(BANDS, 0),
-		last_bands = filled(BANDS, 0), -- the bands of the previous frame
-		clean = filled(BANDS, 0),
-		mid_bands = filled(BANDS, 0),
+		last_bands = filled(BANDS, 0),
 
-		-- Kick, snare, hi-hat. A hit is a rise over bands from..to that
-		-- tops mean + k * deviation of the recent rises, and floor. gap is
-		-- the least distance between two hits in ticks: 240 kicks a minute.
+		-- Kick, snare, hi-hat: a rise over bands from..to above mean + k *
+		-- deviation of the recent rises and above floor, gap ticks apart.
 		onsets = {
 			{ from = 1, to = 3, k = 2.0, floor = 0.05, gap = 10 },
 			{ from = 4, to = 6, k = 2.0, floor = 0.04, gap = 8 },
 			{ from = 7, to = 10, k = 1.8, floor = 0.025, gap = 6 },
 		},
 
-		-- The camera travels right all the time. cam is the world x of the
-		-- left edge of the panel, in units. vis is how far the water has
-		-- passed the pod.
+		-- cam is the world x of the left edge of the panel, vis how far the
+		-- water has passed the pod, grid how far the floor has come closer.
 		cam = 0,
 		cam_v = 20,
 		vis = 0,
 		vis_v = V_VIS,
-		grid = 0, -- how far the floor has moved towards the camera, in depth
-		flow = 0, -- time of the waves, which runs faster on a drop
-		brk = 0, -- 0..1, how deep into a break the music is
+		grid = 0,
+		flow = 0, -- time of the waves
+		brk = 0, -- 0..1, how deep into a break
 		punch = 0, -- the jolt of a drop
 		stroke_at = -huge,
 		strokes = 0,
-		next = 1, -- the dolphin whose turn it is to leap
+		cues = {}, -- for world: stroke strengths, and "drop"
+		next = 1, -- whose turn it is to leap
 
 		dolphins = {},
 		parts = {}, -- spray, drops and bubbles, in the world
@@ -604,30 +499,25 @@ end
 
 reset()
 
--- Swimming -------------------------------------------------------------
+-- Swimming ---------------------------------------------------------------
 
--- stroke beats the flukes and lines up the leaps, leap_all sends the whole
--- pod up, world moves everything by a tick, refit keeps the pod on the
--- panel when its size changes.
-local stroke, leap_all, world, surface_y, refit
+local world, surface_y, refit
 
 do
 	local MAX_PARTS = 500
-	local CRUISE = 24 -- units/s the camera travels at 124 BPM
-	local SHALLOW = 9 -- depth a dolphin comes up to before it leaps
-	local TAIL_AT_BEAT = 1.3 -- phase of the stroke on a beat: the flukes pass level, fastest
-	-- Height of each kind of leap, and the speed it stays under at the
-	-- surface, so it is smooth at 20 frames a second. Both grow with the
-	-- size of the dolphin: one far away leaps less high.
+	local CRUISE = 24 -- units/s of the camera at 124 BPM
+	local SHALLOW = 9 -- depth it comes up to before a leap
+	local TAIL_AT_BEAT = 1.3 -- phase of the stroke on a beat: flukes level, fastest
+	-- Height and top speed at the surface of each kind of leap, for a
+	-- dolphin of size 1. The speed keeps it smooth at 20 frames a second.
 	local KINDS = { hop = { 7, 40 }, leap = { 20, 55 }, soar = { 32, 65 } }
 
 	local function period()
 		return clamp(s.beat > 0 and s.beat or 0.8, 0.3, 1.5)
 	end
 
-	-- Height of the water at world x, in units. The spectrum sets how rough
-	-- it is across the panel; the pattern itself belongs to the world, so it
-	-- slides by as the camera travels.
+	-- Height of the water at world x. The spectrum sets how rough it is
+	-- across the panel, the pattern belongs to the world.
 	function surface_y(x)
 		local u = clamp((x - s.cam) / scene_w, 0, 1) * (BANDS - 1)
 		local i = min(BANDS - 1, floor(u))
@@ -646,39 +536,29 @@ do
 		end
 	end
 
-	-- A crown of spray: drops thrown out in a fan, so it reads as one sheet
-	-- of water and not as noise.
-	local function crown(x, y, n, power, vx)
+	-- A crown of spray in a fan, so it reads as one sheet of water.
+	local function splash(x, y, power, vx)
+		local n = floor(8 + 18 * power)
 		for k = 1, n do
 			local a = pi * (0.12 + 0.76 * (k - 0.5) / n) + (hash(s.time * 31 + k, 20) - 0.5) * 0.2
 			local speed = (30 + 26 * hash(s.time * 13 + k, 22)) * power
-			add(
-				"spray",
-				x + cos(a) * 2,
-				y,
-				-cos(a) * speed + vx * 0.3,
-				-sin(a) * speed,
-				0.5 + 0.5 * hash(s.time * 7 + k, 23)
-			)
+			local life = 0.5 + 0.5 * hash(s.time * 7 + k, 23)
+			add("spray", x + cos(a) * 2, y, -cos(a) * speed + vx * 0.3, -sin(a) * speed, life)
 		end
-	end
-
-	local function splash(x, y, power, vx)
-		crown(x, y, floor(8 + 18 * power), power, vx)
 		s.ripples[#s.ripples + 1] = { x = x, at = s.time, power = power }
 	end
 
-	-- Air time, speed at the surface and gravity of a leap of a height. The
-	-- air time is a whole number of beats, so it lands on a beat, and long
-	-- enough that the leap stays slower than most.
+	-- Air time, speed at the surface and gravity of a leap. The air time is
+	-- a whole number of beats, so it lands on a beat, and the speed stays
+	-- below most.
 	local function plan(height, most)
 		local beat = period()
-		local t = beat * max(1, math.ceil(4 * height / most / beat - 0.05))
+		local t = beat * max(1, ceil(4 * height / most / beat - 0.05))
 		return t, 4 * height / t, 8 * height / (t * t)
 	end
 
-	-- Height and top speed of a leap of a kind for dolphin d. It never
-	-- leaves the panel at the top, not even with the loop of a somersault.
+	-- Height and top speed of a leap for d. It stays on the panel, also with
+	-- the loop of a somersault.
 	local function measure(d, kind, flip)
 		local k = KINDS[kind]
 		local room = 0.8 * (HORIZON - view_top)
@@ -688,8 +568,7 @@ do
 		return min(k[1] * d.size, room), k[2] * d.size
 	end
 
-	-- Lines up a leap that breaks the surface at breach_at. The dolphin
-	-- first comes up to shallow water, then rises along a smooth curve.
+	-- Lines up a leap that breaks the surface at breach_at.
 	local function leap(d, kind, breach_at, flip)
 		if d.mode ~= "swim" and d.mode ~= "prep" then
 			return false
@@ -698,7 +577,6 @@ do
 		return true
 	end
 
-	-- The next dolphin in turn that is free leaps.
 	local function leap_next(kind, breach_at)
 		local n = #s.dolphins
 		for k = 0, n - 1 do
@@ -710,11 +588,10 @@ do
 		end
 	end
 
-	-- Every stroke beats the flukes harder for a moment. Two beats before
-	-- every fourth stroke the next dolphin gets ready, so it leaps on it.
-	-- While the music builds up out of a break they hop on every beat, two
-	-- beats after it.
-	function stroke(strength)
+	-- A stroke beats the flukes harder for a moment. Two beats before every
+	-- fourth one the next dolphin gets ready, so it breaks the surface on it.
+	-- While the music builds up out of a break they hop on every beat.
+	local function stroke(strength)
 		s.strokes = s.strokes + 1
 		for _, d in ipairs(s.dolphins) do
 			d.amp = max(d.amp, 0.22 + 0.28 * strength)
@@ -727,11 +604,10 @@ do
 		end
 	end
 
-	-- On a drop all of them leap, an eighth of a beat apart, and the
-	-- middle-sized one turns a somersault: the big one in front is too
-	-- long for a loop. A dolphin that is in the air already goes again as
-	-- soon as it is back in the water. The whole surface throws up spray.
-	function leap_all()
+	-- On a drop all of them leap, an eighth of a beat apart, and the middle
+	-- one turns a somersault; the big one is too long for a loop. One in the
+	-- air already goes again once it is back in the water.
+	local function leap_all()
 		local beat = period()
 		local front, flipper = 0, nil
 		for _, d in ipairs(s.dolphins) do
@@ -746,7 +622,7 @@ do
 			local flip = d == flipper
 			local _, v0 = plan(measure(d, "soar", flip))
 			local need = max(0.35, 3 * max(1, d.y - HORIZON) / v0)
-			local at = s.time + beat * max(1, math.ceil(need / beat)) + (i - 1) * beat / 8
+			local at = s.time + beat * max(1, ceil(need / beat)) + (i - 1) * beat / 8
 			if not leap(d, "soar", at, flip) then
 				d.encore = flip and "flip" or "soar"
 			end
@@ -758,66 +634,47 @@ do
 		end
 	end
 
-	-- Moves dolphin d by dx on the panel, with its path and afterimage.
-	local function shift(d, dx)
+	-- Moves d sideways by dx, and its path and afterimage by dx, dy.
+	local function shift(d, dx, dy)
 		d.x = d.x + dx
 		for k = 1, TRAIL do
-			d.trail_x[k] = d.trail_x[k] + dx
+			d.trail_x[k], d.trail_y[k] = d.trail_x[k] + dx, d.trail_y[k] + dy
 		end
 		for k = 1, d.ghost_n do
-			d.ghost_x[k] = d.ghost_x[k] + dx
+			d.ghost_x[k], d.ghost_y[k] = d.ghost_x[k] + dx, d.ghost_y[k] + dy
 		end
 	end
 
-	-- After a resize each dolphin keeps its place in the pod, and how far
-	-- it is from it in shares of the width. Spray and ripples belong to the
-	-- old picture.
+	-- After a resize each dolphin keeps its place in the pod, and its
+	-- distance from it in shares of the width. It also has to fit above the
+	-- floor of a flat panel.
 	function refit(old_w)
 		local n = #s.dolphins
 		for _, d in ipairs(s.dolphins) do
 			local away = (d.x - slot_x(d.i, n, old_w)) * scene_w / old_w
 			local x = clamp(slot_x(d.i, n) + away, LEN * 0.6, scene_w - 6)
-			shift(d, x - d.x)
-			d.bias = 0
-			-- A flat panel shows less water, and the dolphin has to fit.
 			local lowest = sea_floor - 4 - 0.1 * LEN * d.size
-			if d.y > lowest then
-				local dy = lowest - d.y
-				d.y = lowest
-				for k = 1, TRAIL do
-					d.trail_y[k] = d.trail_y[k] + dy
-				end
-				for k = 1, d.ghost_n do
-					d.ghost_y[k] = d.ghost_y[k] + dy
-				end
-			end
+			shift(d, x - d.x, min(0, lowest - d.y))
+			d.y, d.bias = min(d.y, lowest), 0
 		end
 		s.parts, s.ripples = {}, {}
 	end
 
+	local wx, wy = {}, {}
+
 	-- Where the path of the head was dist units back, in the water.
 	local function trail_at(d, dist)
-		local tx, ty, i = d.trail_x, d.trail_y, d.head
-		local px, py, walked = tx[i], ty[i], 0
-		for _ = 1, TRAIL - 1 do
-			local j = (i - 2) % TRAIL + 1
-			local dx, dy = tx[j] - px, ty[j] - py
-			local dl = sqrt(dx * dx + dy * dy)
-			if walked + dl >= dist then
-				local f = dl > 0 and (dist - walked) / dl or 0
-				return px + dx * f, py + dy * f
-			end
-			walked, px, py, i = walked + dl, tx[j], ty[j], j
+		local k, x, y = walk(d, dist, 2, wx, wy)
+		if k > 2 then
+			return wx[2], wy[2]
 		end
-		return px, py
+		return x, y
 	end
 
-	-- Where it swims when it is not about to leap.
 	local function depth_of(d, bottom)
 		return min(HORIZON + d.lane + s.brk * 14 * d.size + 2 * sin(d.phase), bottom)
 	end
 
-	-- Back in the water for good. Its place moves to where it is now.
 	local function landed(d, home)
 		d.mode = "swim"
 		d.bias = clamp(d.x - home, -40, 40)
@@ -827,23 +684,23 @@ do
 		end
 	end
 
+	local K_AMP, K_AHEAD, K_TAIL = ease(0.12), ease(0.3), ease(0.5)
+
 	local function move_dolphin(d, active)
 		local beat = period()
 		local L = LEN * d.size
 		local pace = active and 1 or 0.3
 		d.tail = d.tail + TICK * TAU / beat * pace
-		-- On a sure beat the flukes are pulled into step with it, so they
-		-- sweep down on the beat, one a little after the other.
-		if active and s.beat > 0 and s.confidence >= 0.5 then
+		-- On a sure beat the flukes sweep down on it, one after the other.
+		if active and locked() then
 			local at = (s.clock - s.beat_at) / s.beat
 			local want = TAU * (at - floor(at)) + TAIL_AT_BEAT + (d.i - 1) * 0.35
-			d.tail = d.tail + ((want - d.tail + pi) % TAU - pi) * (1 - exp(-TICK / 0.5))
+			d.tail = d.tail + ((want - d.tail + pi) % TAU - pi) * K_TAIL
 		end
 		local kick = s.kick
-		d.amp = d.amp + (0.22 + 0.14 * kick - d.amp) * (1 - exp(-TICK / 0.12))
+		d.amp = d.amp + (0.22 + 0.14 * kick - d.amp) * K_AMP
 
-		-- Each one keeps a place on the panel and drifts around it. On a
-		-- drop they shoot ahead, in a break they fall back.
+		-- Its place on the panel: ahead on a drop, back in a break.
 		local wide = min(1, scene_w / 220)
 		local home = slot_x(d.i, #s.dolphins)
 			+ 12 * wide * sin(s.time * 0.37 + d.i * 2.1)
@@ -852,12 +709,10 @@ do
 		local slot = clamp(home + d.bias, L * 0.6, scene_w - 6)
 		d.bias = d.bias * exp(-TICK / 4)
 		if d.mode ~= "air" then
-			-- Two dolphins side by side give way to each other, or their
-			-- outlines turn into a tangle.
+			-- Two side by side at about the same depth give way to each other,
+			-- or their outlines tangle.
 			local apart = 0
 			for _, e in ipairs(s.dolphins) do
-				-- Only those at about the same depth: the others pass in
-				-- front or behind.
 				local dx, reach = d.x - e.x, LEN * (d.size + e.size) * 0.55
 				if e ~= d and abs(dx) < reach and abs(d.y - e.y) < 0.12 * LEN * (d.size + e.size) then
 					apart = apart + (reach - abs(dx)) * (dx >= 0 and 1 or -1) * 1.5
@@ -865,7 +720,7 @@ do
 			end
 			local fast = d.x < 0 and 1.2 or 0.8
 			local want = clamp(0.8 * (slot - d.x) + apart, -0.25 * V_VIS, fast * V_VIS)
-			d.vx = d.vx + (want - d.vx) * (1 - exp(-2 * TICK))
+			d.vx = d.vx + (want - d.vx) * per_tick(2)
 		end
 
 		local bottom = sea_floor - 4 - 0.1 * L
@@ -877,18 +732,17 @@ do
 			d.y = d.y + d.vy * TICK
 			if d.mode == "prep" then
 				local air, v0, g = plan(measure(d, d.kind, d.flip))
-				-- Rising takes long enough that it turns upwards gently.
+				-- Rising takes long enough to turn upwards gently. Late is
+				-- better than a jerk.
 				local need = max(0.35, 3 * max(1, d.y - HORIZON) / v0)
 				if s.time >= d.breach_at - need then
-					-- Late is better than a jerk: a rise never takes less
-					-- than it needs.
 					d.mode, d.rise_at, d.rise_t = "rise", s.time, max(need, d.breach_at - s.time)
 					d.y0, d.vy0, d.v0, d.air_t, d.g = d.y, d.vy, v0, air, g
 				end
 			end
 		elseif d.mode == "rise" then
-			-- A Hermite curve from where it is to the surface, arriving at
-			-- the speed of the leap. Position and speed stay continuous.
+			-- A Hermite curve to the surface, arriving at the speed of the
+			-- leap, so position and speed stay continuous.
 			local u = min(1, (s.time - d.rise_at) / d.rise_t)
 			local u2, u3, t = u * u, u * u * u, d.rise_t
 			local y1, v1 = HORIZON, -d.v0
@@ -909,18 +763,15 @@ do
 		elseif d.mode == "air" then
 			d.vy = d.vy + d.g * TICK
 			d.y = d.y + d.vy * TICK
-			-- A leap doesn't carry it off the panel.
 			if d.x > scene_w - 8 then
 				d.vx = min(d.vx, 0)
 			end
 			if d.vy > 0 and d.y > surface_y(d.x + s.cam) + 2 then
 				d.flip = false
 				if d.size >= 1.4 then
-					-- A long body keeps its speed into the water and only
-					-- then levels out, or its tail stands in the air while
-					-- the rest of it crawls after the head.
-					-- It goes straight down to its own depth and levels out
-					-- there in one curve, so it doesn't dip a second time.
+					-- A long body keeps its speed into the water and levels out
+					-- at its depth in one curve. Otherwise its tail stands in
+					-- the air while the rest crawls after the head.
 					local hv = s.vis_v + d.ahead_v + d.vx
 					d.mode, d.dive_at = "dive", s.time
 					d.dive_v, d.dive_a = sqrt(hv * hv + d.vy * d.vy), atan2(d.vy, hv)
@@ -947,25 +798,20 @@ do
 		end
 		d.x = d.x + d.vx * TICK
 
-		-- Far off the right edge it comes back from the left, behind the
-		-- camera.
+		-- Far off the right edge it comes back from the left.
 		if d.mode == "swim" and d.x - L > scene_w + 10 then
 			d.x, d.vx, d.bias = -4, V_VIS, 0
 			straighten(d)
 		end
 
-		-- A leap rises and falls fast against how fast the water passes,
-		-- so the path would be a hairpin that the body can't follow. In
-		-- the air a dolphin goes faster through the water, so the top of
-		-- its path is a curve at least about as wide as it is long. Seen
-		-- from the side that only makes the arc wider; it keeps its place
-		-- on the panel.
+		-- A leap rises and falls fast against the water passing by, so its
+		-- path would be a hairpin the body can't follow. In the air it goes
+		-- faster through the water instead, which only widens the arc.
 		local wide_v = 0
 		if d.mode == "dive" then
 			wide_v = max(0, d.dive_v * cos(d.dive_a) - s.vis_v - d.vx)
 		elseif d.mode == "rise" or d.mode == "air" then
 			wide_v = clamp(sqrt(0.9 * L * d.g) - s.vis_v - d.vx, 0, 3 * V_VIS)
-			-- Gently on the way up, or the heading jumps as it sets off.
 			if d.mode == "rise" then
 				local u = min(1, (s.time - d.rise_at) / d.rise_t)
 				wide_v = wide_v * u * u
@@ -974,16 +820,15 @@ do
 		if d.mode == "dive" then
 			d.ahead_v = wide_v
 		else
-			d.ahead_v = d.ahead_v + (wide_v - d.ahead_v) * (1 - exp(-TICK / 0.3))
+			d.ahead_v = d.ahead_v + (wide_v - d.ahead_v) * K_AHEAD
 		end
 		d.ahead = d.ahead + d.ahead_v * TICK
 
-		-- The heading as drawn: the water passes at vis_v.
 		d.h = atan2(d.vy, s.vis_v + d.ahead_v + d.vx)
 		local hx, hy = d.x + s.vis + d.ahead, d.y
 		if d.flip and d.mode == "air" then
-			-- A somersault: the head runs a loop around a point above the
-			-- path in the middle of the leap, and the body follows it.
+			-- A somersault: the head loops around a point above the path in
+			-- the middle of the leap, and the body follows.
 			local u = clamp(((s.time - d.air_at) / d.air_t - 0.2) / 0.6, 0, 1)
 			local phi = TAU * u * u * (3 - 2 * u)
 			local r = 0.32 * L
@@ -994,12 +839,12 @@ do
 		d.head = d.head % TRAIL + 1
 		d.trail_x[d.head], d.trail_y[d.head] = hx, hy
 
-		local wx = d.x + s.cam
-		local surf = surface_y(wx)
+		local x = d.x + s.cam
+		local surf = surface_y(x)
 		local above = d.y < surf
 		if above ~= d.above then
 			-- Coming down throws more water than going up.
-			splash(wx, surf, (above and 0.6 or 1) * (s.drop > 0.3 and 1.4 or 1), d.vx)
+			splash(x, surf, (above and 0.6 or 1) * (s.drop > 0.3 and 1.4 or 1), d.vx)
 			d.above = above
 		end
 		-- Wake: bubbles under water, drops from the flukes in the air.
@@ -1017,57 +862,95 @@ do
 		end
 	end
 
-	-- active is false during a pause: nobody leaps, everything coasts.
-	function world(active)
-		-- Everything that passes by goes with how fast the music feels:
-		-- the camera, the waves, the floor and the dolphins through the
-		-- water. Without a beat it is a little slow.
-		local feel = 0.8
-		if s.beat > 0 and s.confidence >= 0.5 then
-			feel = clamp(60 / (s.fast and s.beat / 2 or s.beat) / 124, 0.6, 1.8)
+	-- Keeps the items of list that pass, in order.
+	local function keep(list, pass)
+		local n = 0
+		for k = 1, #list do
+			if pass(list[k]) then
+				n = n + 1
+				list[n] = list[k]
+			end
 		end
-		s.pace = s.pace + (feel - s.pace) * (1 - exp(-TICK / 1.5))
+		for k = #list, n + 1, -1 do
+			list[k] = nil
+		end
+	end
+
+	-- Moves a particle by a tick. Returns whether it is still there.
+	local function fly(q)
+		if q.kind == "bubble" then
+			q.vy = q.vy - 4 * TICK
+		else
+			q.vy = q.vy + 100 * TICK
+		end
+		q.x, q.y, q.life = q.x + q.vx * TICK, q.y + q.vy * TICK, q.life - TICK
+		-- The waves stay within 10 units of the water line.
+		local surf = abs(q.y - HORIZON) < 10 and surface_y(q.x) or HORIZON
+		if q.kind == "bubble" then
+			return q.life > 0 and q.y > surf + 1
+		end
+		return q.life > 0 and not (q.vy > 0 and q.y > surf + 1)
+	end
+
+	local function fresh(r)
+		return s.time - r.at < 1.5
+	end
+
+	local K_PACE = ease(1.5)
+
+	-- active is false in a pause: nobody leaps, everything coasts.
+	function world(active)
+		-- Strokes and drops the music asked for, in order.
+		local cues = s.cues
+		for i = 1, #cues do
+			if cues[i] == "drop" then
+				leap_all()
+			else
+				stroke(cues[i])
+			end
+			cues[i] = nil
+		end
+		-- Everything that passes by goes with how fast the music feels,
+		-- without a beat a little slow.
+		local feel = 0.8
+		if locked() then
+			feel = clamp(60 / beat_len() / 124, 0.6, 1.8)
+		end
+		s.pace = s.pace + (feel - s.pace) * K_PACE
 		local pace = s.pace
 		-- A break: the music has been quieter than usual for a while.
 		local want = (s.low > 0.6 or s.swell < -0.4) and 1 or 0
-		s.brk = s.brk + (want - s.brk) * (1 - exp(-(want > s.brk and 1.2 or 6) * TICK))
+		s.brk = s.brk + (want - s.brk) * per_tick(want > s.brk and 1.2 or 6)
 		local age = s.clock - s.drop_at
 		s.punch = age >= 0 and exp(-age / 0.5) or 0
 		s.flow = s.flow + TICK * (pace + 0.6 * s.drop - 0.4 * s.brk)
-		-- The punch of the last beat. The clock stands in a pause, so rest
-		-- lets it fade there.
+		-- The clock stands in a pause, so rest fades pulse_amp instead.
 		local per = s.pulse_p
 		s.env = s.pulse_amp * exp(-max(0, s.clock - s.pulse_at) / clamp(0.3 * per, 0.07, 0.13))
-		-- Slow music drives the scene gently, fast music hard.
 		s.drive = clamp((pace - 0.6) / 0.6, 0.15, 1)
 		s.kick = min(1.5, max(s.thump, s.env) * PULSE * (0.55 + 0.45 * s.drive))
-		-- How much of the motion comes in a push per beat: all of it on a
-		-- sure beat, some on kicks alone, little in a break, none in
-		-- silence. Slow music pushes softer.
+		-- How much of the motion comes as a push per beat: all on a sure
+		-- beat, some on kicks alone, none in silence.
 		local sure = 0
 		if active and s.quiet < SILENCE_STOP then
-			if s.beat > 0 and s.confidence >= 0.5 then
+			if locked() then
 				sure = 1
 			elseif s.clock - s.pulse_at < 1.5 then
 				sure = 0.6
 			end
 		end
-		s.lock = s.lock + (sure - s.lock) * (1 - exp(-2 * TICK))
+		s.lock = s.lock + (sure - s.lock) * per_tick(2)
 		local share = min(1, PULSE) * (1 - 0.7 * s.brk) * s.lock * s.drive
 
-		-- The camera travels faster to faster music, slows down in a break
-		-- and gets a push on a drop. In silence it drifts. Part of the way
-		-- comes as a shove on every beat that eases out before the next.
 		local target = CRUISE * pace ^ 1.7 * (1 - 0.65 * s.brk) * (1 + 1.6 * s.drop)
 		if s.quiet >= SILENCE_STOP or not active then
 			target = CRUISE * 0.2
 		end
-		s.cam_v = s.cam_v + (target - s.cam_v) * (1 - exp(-3 * TICK))
-		-- The floor comes one line closer on every beat, faster on a drop
-		-- and slowly in a break. Without a beat it glides.
+		s.cam_v = s.cam_v + (target - s.cam_v) * per_tick(3)
+		-- The floor comes one line closer on every beat.
 		local floor_v = 0.3 * pace * pace
-		if s.beat > 0 and s.confidence >= 0.5 then
-			floor_v = GRID_STEP / (s.fast and s.beat / 2 or s.beat) * (s.calm and 0.5 or 1)
+		if locked() then
+			floor_v = GRID_STEP / beat_len() * (s.calm and 0.5 or 1)
 		end
 		floor_v = floor_v * (1 - 0.6 * s.brk)
 		local cam_push, grid_push = min(0.3, 0.3 * PULSE * share), min(0.95, 0.75 * PULSE * share)
@@ -1076,17 +959,14 @@ do
 			s.cam_owed = s.cam_owed + cam_push * s.cam_v * per
 			s.grid_owed = s.grid_owed + grid_push * floor_v * per
 		end
-		local cam_paid = s.cam_owed * (1 - exp(-TICK / clamp(0.25 * per, 0.06, 0.12)))
-		local grid_paid = s.grid_owed * (1 - exp(-TICK / clamp(0.18 * per, 0.045, 0.09)))
+		local cam_paid = s.cam_owed * ease(clamp(0.25 * per, 0.06, 0.12))
+		local grid_paid = s.grid_owed * ease(clamp(0.18 * per, 0.045, 0.09))
 		s.cam_owed, s.grid_owed = s.cam_owed - cam_paid, s.grid_owed - grid_paid
 		local moved = (1 - cam_push) * s.cam_v * TICK + cam_paid
 		s.cam, s.speed = s.cam + moved, moved / TICK
 		s.grid = s.grid + TICK * ((1 - grid_push) * floor_v + 1.4 * s.drop) + grid_paid
 		s.vis_v = V_VIS * pace
 		s.vis = s.vis + s.vis_v * TICK
-		for i = 1, BANDS do
-			s.peak[i] = max(s.level[i], s.peak[i] - 0.6 * TICK)
-		end
 
 		for _, d in ipairs(s.dolphins) do
 			if not active and d.mode == "prep" then
@@ -1094,43 +974,8 @@ do
 			end
 			move_dolphin(d, active)
 		end
-
-		local parts, kept = s.parts, 0
-		for k = 1, #parts do
-			local q = parts[k]
-			if q.kind == "bubble" then
-				q.vy = q.vy - 4 * TICK
-			else
-				q.vy = q.vy + 100 * TICK
-			end
-			q.x, q.y, q.life = q.x + q.vx * TICK, q.y + q.vy * TICK, q.life - TICK
-			-- The waves never reach further than 10 units from the water
-			-- line, so only near it the surface needs working out.
-			local surf = abs(q.y - HORIZON) < 10 and surface_y(q.x) or HORIZON
-			local alive = q.life > 0
-			if q.kind == "bubble" then
-				alive = alive and q.y > surf + 1
-			else
-				alive = alive and not (q.vy > 0 and q.y > surf + 1)
-			end
-			if alive then
-				kept = kept + 1
-				parts[kept] = q
-			end
-		end
-		for k = #parts, kept + 1, -1 do
-			parts[k] = nil
-		end
-		local ripples, left = s.ripples, 0
-		for k = 1, #ripples do
-			if s.time - ripples[k].at < 1.5 then
-				left = left + 1
-				ripples[left] = ripples[k]
-			end
-		end
-		for k = #ripples, left + 1, -1 do
-			ripples[k] = nil
-		end
+		keep(s.parts, fly)
+		keep(s.ripples, fresh)
 	end
 end
 
@@ -1140,82 +985,65 @@ end
 local play, rest
 
 do
-	-- The tempo is read every TEMPO_EVERY ticks, as a beat of LAG_MIN to
-	-- LAG_MAX ticks (60 to 185 BPM). Hi-hats count half in the flux, or the
-	-- eighths pass for the beat.
+	-- The tempo is read every TEMPO_EVERY ticks, as a period of LAG_MIN to
+	-- LAG_MAX ticks (60 to 185 BPM). Hi-hats count half, or the eighths
+	-- pass for the beat.
 	local TEMPO_EVERY = 20
 	local LAG_MIN, LAG_MAX = 13, 40
 	local FLUX_WEIGHT = { 1, 1, 0.5 }
 	local PRIOR_WIDTH = 1.0 -- octaves
 	-- The bands can't tell a beat from half or double of it, so the period
-	-- is folded into one octave: FOLD to 2 * FOLD seconds (85 to 170 BPM),
-	-- or 55 to 110 BPM for calm music. Music turns calm when the top bands
-	-- hold less than MUFFLED of the level, and lively again above BRIGHT.
+	-- is folded into FOLD to 2 * FOLD s (85 to 170 BPM), 55 to 110 BPM for
+	-- calm music. Music is calm when the top bands hold less than MUFFLED of
+	-- the level, lively again above BRIGHT.
 	local FOLD, FOLD_CALM = 0.5 / 2 ^ 0.5, 0.55
 	local MUFFLED, BRIGHT = 0.045, 0.06
-	local FOLD_SLACK = 1.08 -- the beat may be this far outside the octave before it's refolded
-	local SALIENT = 1.5 -- best score against the mean score, to count as a beat
+	local FOLD_SLACK = 1.08 -- how far outside the octave the beat may get before it is refolded
+	local SALIENT = 1.5 -- best score against the mean, to count as a beat
 	local SAME = 0.06 -- periods this close are the same tempo
-	local MARGIN = 1.3 -- another tempo has to score this much better
-	local RIVAL_WINS = 3 -- this many checks in a row to take over
-	local SWAY, SWAY_WINS = 1.05, 6 -- a tempo that fits a bit better takes over if it lasts longer
-	local HOLD = 0.35 -- best score against its average below which the tempo holds
+	local MARGIN, RIVAL_WINS = 1.3, 3 -- a tempo this much better takes over after this many checks
+	local SWAY, SWAY_WINS = 1.05, 6 -- and one a bit better if it lasts longer
+	local HOLD = 0.35 -- below this share of its usual score the tempo holds
 	local CONF_STEP = 0.25
-	-- Autocorrelation at half the beat against the beat, averaged, from
-	-- which the music counts as twice as fast as read.
+	-- Autocorrelation at half the beat against the beat from which the
+	-- music counts as twice as fast as read.
 	local FAST_FIT, FAST_FIT_CALM, FIT_STEP = 0.16, 0.6, 0.15
 	local PHASES = 16
 
-	-- The flukes beat on every beat. Above ACCENT BPM every other stroke is
-	-- a weak one, or the pod would look like it flails.
+	-- Above ACCENT BPM every other stroke is weak, or the pod flails.
 	local ACCENT, WEAK = 120, 0.55
 	local KICK_GAP = 0.9 -- s between strokes on kicks, while there is no tempo
-	local LEAST_GAP = 0.33 -- s between strokes on the beat, when the beat was just re-read
-	local IDLE_GAP = 1.7 -- s between strokes when there is music but no beat
-	local IDLE_STRENGTH = 0.55
+	local LEAST_GAP = 0.33 -- s between strokes on the beat, when it was just re-read
+	local IDLE_GAP, IDLE_STRENGTH = 1.7, 0.55 -- strokes to music without a beat
 	local BURST, BURST_GAP = 2, 0.42 -- extra strokes of a drop
 
-	-- A drop: the short energy average jumps above the long one.
-	local DROP_RATIO = 1.5
-	local DROP_FLOOR = 0.12
+	local DROP_RATIO, DROP_FLOOR = 1.5, 0.12
 	local DROP_GAP = 8.0 -- s between drops
 	local DROP_WARMUP = 4.0 -- s of music before a drop counts
+	local DROP_RISE, DROP_FADE, DROP_LIFE = 0.15, 2.0, 5
 	local SILENCE = 0.02
-	local MUTE = 0.3 -- s without hits after a break, while the bands rise again
-	local DROP_RISE = 0.15
-	local DROP_FADE = 2.0
-	local DROP_LIFE = 5
-	-- A lift: the music comes back to LIFT_BACK of its long average after
-	-- LIFT_BREAK s below LIFT_LOW of it, or a part of it is LIFT_LOUD times
-	-- as loud. A chorus after a verse, a drop after a break.
+	local MUTE = 0.3 -- s without hits after a pause, while the bands rise again
+	-- A lift is a drop too: the music comes back to LIFT_BACK of its long
+	-- average after LIFT_BREAK s below LIFT_LOW of it, or a part is
+	-- LIFT_LOUD times as loud. A chorus after a verse, a drop after a break.
 	local LIFT_BREAK, LIFT_LOW, LIFT_BACK, LIFT_LOUD = 1.5, 0.6, 0.8, 1.25
-	local K_MID, K_LONG = 1 - exp(-0.5 * TICK), 1 - exp(-0.05 * TICK)
 
-	-- A predicted beat fires LEAD seconds early, because the bands lag the
-	-- sound.
-	local LEAD = 0.05
-	local BEAT_THUMP = 1.0 -- its thump at full confidence
+	local LEAD = 0.05 -- s a predicted beat comes early, as the bands lag the sound
 	local SURE = 0.75 -- confidence from which a predicted beat thumps in full
 	local OFF_GRID = 0.35 -- a kick off the beat thumps this much, once the beat is sure
-
 	local HIT_TYPICAL = 0.6 -- strength of a hit as strong as the recent ones
-	local HAT_WAIT = 2 -- no hi-hat within this many ticks of a snare
+	local HAT_WAIT = 2 -- ticks after a snare without hi-hats
 
 	local BAND_RELAX = 0.08 -- how fast the range of a band closes in, per second
 	local BAND_SPAN = 0.12 -- its least width
 
-	-- Smoothing factor per tick for a rate of r per second.
-	local function per_tick(r)
-		return 1 - exp(-r * TICK)
-	end
-
 	local K_LOUD = per_tick(1.5)
 	local K_LEVEL_UP, K_LEVEL_DOWN = per_tick(12), per_tick(6)
 	local K_FAST, K_SLOW = per_tick(4.0), per_tick(0.15)
+	local K_MID, K_LONG = per_tick(0.5), per_tick(0.05)
 	local K_THUMP, K_SNAP = per_tick(8), per_tick(11)
 
-	-- Tracks each band against its own recent range. Returns the overall
-	-- loudness, 0..1.
+	-- Tracks each band within its recent range. Returns the overall level.
 	local function track_levels(bands)
 		local lo, hi, level = s.band_min, s.band_max, s.level
 		local loud = 0
@@ -1231,23 +1059,18 @@ do
 		return loud
 	end
 
-	-- A beat also repeats at its multiples, so half and double tempo fit
-	-- the music just as well. PRIOR prefers the period closest to 0.5 s.
-	-- It is indexed in quarter ticks from LAG_MIN, like scores below.
+	-- A beat also repeats at its multiples, so PRIOR prefers periods close
+	-- to 0.5 s. Indexed in quarter ticks from LAG_MIN, like scores.
 	local PRIOR = {}
 	for i = 0, (LAG_MAX - LAG_MIN) * 4 do
 		local octaves = math.log((LAG_MIN + i / 4) * TICK / 0.5) / math.log(2)
 		PRIOR[i] = exp(-0.5 * (octaves / PRIOR_WIDTH) ^ 2)
 	end
 
-	-- Scratch tables of estimate_tempo: the flux oldest first, the same
-	-- smoothed and less its mean, its autocorrelation by lag in ticks, the
-	-- score per period, and the flux summed per part of a beat.
+	-- Scratch tables of estimate_tempo.
 	local raw, wave, acf, scores, phases, kphases = {}, {}, {}, {}, {}, {}
-	local KICK_SAY = 1.0
-	local ACF_MAX = 4 * LAG_MAX + 3 -- refining the period looks 3 ticks past 4 beats
+	local ACF_MAX = 4 * LAG_MAX + 3 -- refining at four beats looks 3 ticks further
 
-	-- Autocorrelation at a fractional lag.
 	local function acf_at(lag)
 		local whole = floor(lag)
 		return acf[whole] + (acf[whole + 1] - acf[whole]) * (lag - whole)
@@ -1265,8 +1088,7 @@ do
 		return best
 	end
 
-	-- Where the top of a peak lies between its three samples, as an offset
-	-- of -0.5..0.5 from the middle one.
+	-- Offset of the top of a peak from its middle sample, -0.5..0.5.
 	local function peak_offset(before, top, after)
 		local bend = before - 2 * top + after
 		if not (bend < 0) then
@@ -1275,9 +1097,6 @@ do
 		return max(-0.5, min(0.5, 0.5 * (before - after) / bend))
 	end
 
-	-- Music repeats every two beats more than every single one, and its
-	-- eighths repeat too, so a period may be double the beat or half of it.
-	-- fold_period moves it into the octave for the current mood.
 	local function fold_period(period)
 		local least = s.calm and FOLD_CALM or FOLD
 		if not (period > 0 and period < huge) then
@@ -1292,8 +1111,8 @@ do
 		return period
 	end
 
-	-- Decides between calm and lively from the share of the top bands, and
-	-- refolds the beat when that changes.
+	-- Calm or lively, from the share of the top bands. A change refolds the
+	-- beat.
 	local function update_calm(top, all)
 		if all < SILENCE then
 			return
@@ -1318,13 +1137,13 @@ do
 		end
 	end
 
-	-- How well the current beat still fits: the best score near its period,
-	-- near half of it and near double.
+	-- How well the current beat still fits: the best score near it, near
+	-- half of it and near double.
 	local function current_score()
 		local best = 0
 		for octave = -1, 1 do
 			local ticks = s.beat * 2 ^ octave / TICK
-			local from = math.ceil((ticks * (1 - SAME) - LAG_MIN) * 4)
+			local from = ceil((ticks * (1 - SAME) - LAG_MIN) * 4)
 			local to = floor((ticks * (1 + SAME) - LAG_MIN) * 4)
 			for i = max(0, from), min((LAG_MAX - LAG_MIN) * 4, to) do
 				best = max(best, scores[i])
@@ -1333,13 +1152,25 @@ do
 		return best
 	end
 
-	-- Reads the beat from the rises of all bands instead of the kicks alone:
-	-- a breakbeat has its kicks off the beat and the snare on it. The beat is
-	-- the lag at which the flux repeats, at its multiples too.
+	-- period wins against the current beat once it has won `wins` checks in
+	-- a row, counted in s[count].
+	local function challenge(period, count, wins)
+		if abs(period - s.rival) < SAME * s.rival then
+			s[count] = s[count] + 1
+		else
+			s.rival, s[count] = period, 1
+		end
+		if s[count] >= wins then
+			s.beat, s[count] = period, 0
+		end
+	end
+
+	-- Reads the beat from the rises of all bands, not the kicks alone: a
+	-- breakbeat has its kicks off the beat. The beat is the lag at which the
+	-- flux repeats, at its multiples too.
 	local function estimate_tempo()
 		-- cliamp analyzes the audio every other tick, so a rise shows up a
-		-- tick early or late. Without smoothing, beats that fall between two
-		-- ticks don't correlate.
+		-- tick early or late. Without smoothing those don't correlate.
 		local flux, head = s.flux, s.flux_head
 		local mean = 0
 		for i = 1, FLUX_LEN do
@@ -1374,14 +1205,13 @@ do
 			end
 		end
 		if best <= 0 or best * ((LAG_MAX - LAG_MIN) * 4 + 1) < SALIENT * total then
-			-- No beat in there.
 			s.confidence = max(0, s.confidence - CONF_STEP / 2)
 			return
 		end
-		-- A break: the beat is far weaker than it has been. What repeats in
-		-- it is no reason to change the tempo; the drums come back in it.
+		-- In a break the beat is far weaker than before. What repeats there is
+		-- no reason to change the tempo; forget the loud part slowly, or a
+		-- quiet track never re-reads.
 		if s.beat > 0 and best < HOLD * s.tempo_level then
-			-- Forget the loud part slowly, or a quiet track never re-reads.
 			s.tempo_level = s.tempo_level * 0.97
 			return
 		end
@@ -1396,9 +1226,9 @@ do
 			end
 		end
 		local period = fold_period((at + peak_offset(acf[at - 1], peak, acf[at + 1])) / 4 * TICK)
-		-- A period right at the edge of the octave lands on the other side
-		-- at the next check, and the strokes would double. So stay with the
-		-- current beat, unless that one has left the octave for good.
+		-- A period at the edge of the octave lands on the other side at the
+		-- next check, which would double the strokes. So the current beat
+		-- stays unless it left the octave for good.
 		local least = s.calm and FOLD_CALM or FOLD
 		if s.beat > 0 and (s.beat < least / FOLD_SLACK or s.beat >= 2 * least * FOLD_SLACK) then
 			s.beat = fold_period(s.beat)
@@ -1414,38 +1244,24 @@ do
 			s.confidence = min(1, s.confidence + CONF_STEP)
 			s.rival_count = 0
 		elseif best > MARGIN * current_score() then
-			-- Another tempo fits much better. It takes over if it lasts.
 			s.confidence = max(0, s.confidence - CONF_STEP / 2)
-			if abs(period - s.rival) < SAME * s.rival then
-				s.rival_count = s.rival_count + 1
-			else
-				s.rival, s.rival_count = period, 1
-			end
-			if s.rival_count >= RIVAL_WINS then
-				s.beat, s.rival_count = period, 0
-			end
+			challenge(period, "rival_count", RIVAL_WINS)
 		else
-			-- The current beat fits about as well. Dense music has many
-			-- periods that do; don't hop between them. One that keeps
-			-- fitting better for a few seconds wins all the same: the 808s
-			-- of trap and phonk repeat every one and a half beats.
+			-- Dense music has many periods that fit about as well; don't hop
+			-- between them. The 808s of trap repeat every one and a half
+			-- beats, so one that keeps fitting better wins all the same.
 			s.confidence = min(1, s.confidence + CONF_STEP)
 			s.rival_count = 0
 			if best > SWAY * current_score() then
-				if abs(period - s.rival) < SAME * s.rival then
-					s.slow_count = s.slow_count + 1
-				else
-					s.rival, s.slow_count = period, 1
-				end
-				if s.slow_count >= SWAY_WINS then
-					s.beat, s.slow_count = period, 0
-				end
+				challenge(period, "slow_count", SWAY_WINS)
 			else
 				s.slow_count = 0
 			end
 		end
 
-		-- Phase: the part of the beat that collects the most flux is the beat.
+		-- Phase: the part of the beat that collects the most flux. The kicks
+		-- have a say: under a loud bass they hardly add to the flux, and the
+		-- hats and claps between the beats would win.
 		local ticks = s.beat / TICK
 		for i = 1, PHASES do
 			phases[i], kphases[i] = 0, 0
@@ -1457,16 +1273,13 @@ do
 			local k = kf[(head + t - 1) % FLUX_LEN + 1]
 			kphases[part] = kphases[part] + k * k
 		end
-		-- The kicks have their say on where the beat is: under a loud bass
-		-- they hardly add to the flux, and the hats and claps between the
-		-- beats would win. Both are scaled to their top.
 		local ftop, ktop = 0, 0
 		for i = 1, PHASES do
 			ftop, ktop = max(ftop, phases[i]), max(ktop, kphases[i])
 		end
 		if ftop > 0 and ktop > 0 then
 			for i = 1, PHASES do
-				phases[i] = phases[i] / ftop + KICK_SAY * kphases[i] / ktop
+				phases[i] = phases[i] / ftop + kphases[i] / ktop
 			end
 		end
 		local most, part = 0, 1
@@ -1479,12 +1292,10 @@ do
 		local ago = (part - 0.5 + shift) / PHASES * ticks
 		s.beat_at = s.clock - ago * TICK
 
-		-- Twice as fast as read? Only where half the beat is still a beat
-		-- (LAG_MIN, 185 BPM). How well half the beat repeats is averaged
-		-- over a few seconds, and the switch has some room either way, so
-		-- it doesn't flip back and forth. A breakbeat at 174 only just
-		-- shows it; calm music like lo-fi has swung hats that do too, so it
-		-- needs much more.
+		-- Twice as fast as read, where half the beat is still a beat? Averaged
+		-- over a few seconds with some room either way, so it doesn't flip. A
+		-- breakbeat at 174 only just shows it; lo-fi has swung hats that do
+		-- too, so calm music needs much more.
 		local half = s.beat / 2 / TICK
 		local fit = 0
 		if half >= LAG_MIN then
@@ -1511,30 +1322,28 @@ do
 		s.pulse_at, s.pulse_amp, s.pulse_p, s.pending = s.clock, amp, period, true
 	end
 
-	-- A stroke of the flukes. The pod leaps on every fourth one.
 	local function push_off(strength)
 		s.stroke_at = s.time
-		stroke(strength)
+		s.cues[#s.cues + 1] = strength
 	end
 
-	-- Thumps on the beats of the tempo, so the water also pulses where no
-	-- kick was found, and strokes on them.
+	-- Thumps and strokes on the beats of the tempo, also where no kick was
+	-- found.
 	local function predict_beat()
-		if s.beat <= 0 or s.confidence < 0.5 then
+		if not locked() then
 			return
 		end
-		local period = s.fast and s.beat / 2 or s.beat
+		local period = beat_len()
 		local beats = (s.clock + LEAD - s.beat_at) / period
 		local phase = beats - floor(beats)
-		s.phase = phase
-		-- The phase wraps on a beat. It can also wrap when the tempo was
-		-- just re-read, so require most of a beat since the last one.
+		-- The phase also wraps when the tempo was just re-read, so it takes
+		-- most of a beat since the last one.
 		if phase < s.beat_phase and s.clock - s.predicted_at > 0.6 * period then
 			s.predicted_at = s.clock
-			-- Twice as fast as read: the beats in between thump a little
-			-- less, and the flukes only beat on the ones read.
+			-- In fast music the beats in between thump a little less, and the
+			-- flukes only beat on the ones read.
 			local on_read = not s.fast or floor(beats + 0.5) % 2 == 0
-			thump(BEAT_THUMP * min(1, s.confidence / SURE) * (on_read and 1 or 0.85))
+			thump(min(1, s.confidence / SURE) * (on_read and 1 or 0.85))
 			pulse(on_read and 1 or 0.85, period)
 			if on_read then
 				s.beats = s.beats + 1
@@ -1548,8 +1357,8 @@ do
 		s.beat_phase = phase
 	end
 
-	-- Strokes without a beat: on kicks while the tempo is unsure, slow ones
-	-- to music without drums, and the burst of a drop.
+	-- Strokes without a beat: the burst of a drop, and slow ones to music
+	-- without drums.
 	local function free_strokes()
 		local since = s.time - s.stroke_at
 		if s.burst > 0 and since >= BURST_GAP then
@@ -1560,75 +1369,68 @@ do
 		end
 	end
 
-	-- Finds kick, snare and hi-hat as rises, not levels, so a loud bass line
+	local function on_hit(part, o)
+		-- Rated against the recent hits, or every kick looks hard.
+		local usual = s.typical[part]
+		local strength = HIT_TYPICAL
+		if usual > 0 then
+			strength = min(1, HIT_TYPICAL * o.over / usual)
+			s.typical[part] = usual + (o.over - usual) * 0.2
+		else
+			s.typical[part] = o.over
+		end
+		if part == 1 then
+			-- While the tempo is unsure the scene moves on the kicks.
+			local gap = s.clock - s.kick_at
+			if s.confidence < 0.5 and s.clock - s.pulse_at > 0.25 then
+				pulse(0.6 + 0.4 * strength, gap < 1 and clamp(gap, 0.3, 0.9) or 0.5)
+			end
+			s.kick_at = s.clock
+			if s.beat > 0 and s.confidence >= SURE then
+				local x = (s.clock - s.beat_at) / beat_len()
+				if abs(x - floor(x + 0.5)) > 0.2 then
+					strength = strength * OFF_GRID
+				end
+			end
+			thump(strength)
+			if s.confidence < 0.5 and s.time - s.stroke_at >= KICK_GAP then
+				push_off(0.6 + 0.4 * strength)
+			end
+		elseif part == 2 then
+			s.snare_at = s.clock
+			s.snap = max(s.snap, strength)
+			-- The highs of a snare may rise a tick before its mids. Take that
+			-- hi-hat back.
+			if s.clock - s.hat_at < (HAT_WAIT + 0.5) * TICK then
+				s.hat_count, s.hat_at = s.hat_count - 1, -huge
+			end
+		else
+			s.hat_count, s.hat_at, s.hat_strength = s.hat_count + 1, s.clock, strength
+		end
+	end
+
+	-- Kick, snare and hi-hat are rises, not levels, so a loud bass line
 	-- doesn't hide the kicks.
 	local function detect_hits(bands)
-		local prev = s.prev
+		local prev, onsets = s.prev, s.onsets
 		local flux = 0
 		if s.has_prev then
-			local onsets = s.onsets
+			local snare = onsets[2]
 			for part, o in ipairs(onsets) do
 				local rise = 0
 				for i = o.from, o.to do
 					rise = rise + max(0, bands[i] - prev[i])
 				end
 				flux = flux + rise * FLUX_WEIGHT[part]
-				local threshold = max(o.mean + o.k * o.dev, o.floor)
-				o.over = rise / threshold
+				o.over = rise / max(o.mean + o.k * o.dev, o.floor)
 				o.mean = o.mean * 0.92 + rise * 0.08
 				o.dev = o.dev * 0.92 + abs(rise - o.mean) * 0.08
-			end
-			local kick, snare, hat = onsets[1], onsets[2], onsets[3]
-			for part, o in ipairs(onsets) do
-				local hit = o.over > 1 and o.since + 1 >= o.gap
-				if o == hat then
-					-- A snare is noise from the mids up, so highs that rise
-					-- right after one are not a hi-hat.
-					hit = hit and snare.since > HAT_WAIT
-				end
+				-- A snare is noise from the mids up: highs right after it are
+				-- no hi-hat.
+				local hit = o.over > 1 and o.since + 1 >= o.gap and (part < 3 or snare.since > HAT_WAIT)
 				o.since = hit and 0 or o.since + 1
 				if hit and s.mute <= 0 then
-					-- Rate the hit against the recent ones, or every kick
-					-- looks hard.
-					local usual = s.typical[part]
-					local strength = HIT_TYPICAL
-					if usual > 0 then
-						strength = min(1, HIT_TYPICAL * o.over / usual)
-						s.typical[part] = usual + (o.over - usual) * 0.2
-					else
-						s.typical[part] = o.over
-					end
-					if o == kick then
-						-- The surface heaves and the flukes beat. While the
-						-- tempo is unsure the scene moves on the kicks.
-						local gap = s.clock - s.kick_at
-						if s.confidence < 0.5 and s.clock - s.pulse_at > 0.25 then
-							pulse(0.6 + 0.4 * strength, gap < 1 and clamp(gap, 0.3, 0.9) or 0.5)
-						end
-						s.kick_at = s.clock
-						if s.beat > 0 and s.confidence >= SURE then
-							local period = s.fast and s.beat / 2 or s.beat
-							local x = (s.clock - s.beat_at) / period
-							if abs(x - floor(x + 0.5)) > 0.2 then
-								strength = strength * OFF_GRID
-							end
-						end
-						thump(strength)
-						if s.confidence < 0.5 and s.time - s.stroke_at >= KICK_GAP then
-							push_off(0.6 + 0.4 * strength)
-						end
-					elseif o == snare then
-						-- The spray lights up.
-						s.snare_at = s.clock
-						s.snap = max(s.snap, strength)
-						-- Sometimes the highs of a snare rise a tick before
-						-- its mids. Take that hi-hat back.
-						if s.clock - s.hat_at < (HAT_WAIT + 0.5) * TICK then
-							s.hat_count, s.hat_at = s.hat_count - 1, -huge
-						end
-					else
-						s.hat_count, s.hat_at, s.hat_strength = s.hat_count + 1, s.clock, strength
-					end
+					on_hit(part, o)
 				end
 			end
 		end
@@ -1638,10 +1440,10 @@ do
 		end
 		s.flux_head = s.flux_head % FLUX_LEN + 1
 		s.flux[s.flux_head] = flux
-		s.kflux[s.flux_head] = s.has_prev and min(3, s.onsets[1].over) or 0
+		s.kflux[s.flux_head] = min(3, onsets[1].over)
 	end
 
-	-- Finds drops in the raw energy. On a drop the whole pod leaps.
+	-- Drops in the raw energy. On a drop the whole pod leaps.
 	local function detect_drop(energy)
 		if energy < SILENCE then
 			s.heard = 0
@@ -1655,10 +1457,10 @@ do
 			end
 			s.heard = s.heard + TICK
 		end
-		s.energy_fast = s.energy_fast + (energy - s.energy_fast) * K_FAST
-		-- During warm-up the long average follows as fast as the short one.
-		s.energy_slow = s.energy_slow + (energy - s.energy_slow) * (s.heard < DROP_WARMUP and K_FAST or K_SLOW)
+		-- During warm-up the long averages follow as fast as the short one.
 		local warm = s.heard < DROP_WARMUP
+		s.energy_fast = s.energy_fast + (energy - s.energy_fast) * K_FAST
+		s.energy_slow = s.energy_slow + (energy - s.energy_slow) * (warm and K_FAST or K_SLOW)
 		s.energy_mid = s.energy_mid + (energy - s.energy_mid) * (warm and K_FAST or K_MID)
 		s.energy_long = s.energy_long + (energy - s.energy_long) * (warm and K_FAST or K_LONG)
 		local long = max(s.energy_long, SILENCE)
@@ -1676,12 +1478,11 @@ do
 			lift = lift or s.low >= LIFT_BREAK
 			s.low = 0
 		end
-		local jump = s.energy_fast > DROP_RATIO * s.energy_slow or lift
-		jump = jump and s.energy_fast > DROP_FLOOR
+		local jump = (s.energy_fast > DROP_RATIO * s.energy_slow or lift) and s.energy_fast > DROP_FLOOR
 		if jump and not warm and s.clock - s.drop_at > DROP_GAP then
 			s.drop_at = s.clock
 			s.burst = BURST
-			leap_all()
+			s.cues[#s.cues + 1] = "drop"
 			push_off(1)
 		end
 		local age = s.clock - s.drop_at
@@ -1707,15 +1508,16 @@ do
 		return late
 	end
 
-	-- cliamp smooths the bands and hands over their state at the end of a
-	-- frame, with a faster attack than release. These are its two rates.
+	-- cliamp smooths the bands with a faster attack than release and hands
+	-- them over at the end of a frame. These are its two rates.
 	local EASE_UP, EASE_DOWN = 34, 10
+	local clean, mid = {}, {}
 
-	-- The bands at share `after` of the way through a frame of span seconds.
+	-- The bands at share `after` of the way through a frame of span s.
 	local function between(bands, after, span)
 		local up = (1 - exp(-EASE_UP * after * span)) / (1 - exp(-EASE_UP * span))
 		local down = (1 - exp(-EASE_DOWN * after * span)) / (1 - exp(-EASE_DOWN * span))
-		local from, mid = s.last_bands, s.mid_bands
+		local from = s.last_bands
 		for i = 1, BANDS do
 			local change = bands[i] - from[i]
 			mid[i] = from[i] + change * (change > 0 and up or down)
@@ -1723,14 +1525,13 @@ do
 		return mid
 	end
 
-	-- One tick of playback.
 	local function step(bands)
 		s.hush, s.slow = 1, 0
 		bands = delay(bands)
 		s.loud = s.loud + (track_levels(bands) - s.loud) * K_LOUD
 		s.clock, s.time = s.clock + TICK, s.time + TICK
 		if not s.playing then
-			-- The bands rise out of the break. That is no drum hit.
+			-- The bands rise out of the pause. That is no drum hit.
 			s.has_prev, s.mute, s.playing = false, MUTE, true
 		end
 		s.mute = max(0, s.mute - TICK)
@@ -1753,12 +1554,10 @@ do
 	end
 
 	-- The last tick of a frame gets the bands as cliamp gave them, the ticks
-	-- before it get the bands on the way there.
+	-- before it the bands on the way there.
 	function play(bands, steps)
-		-- A NaN or an infinity would spread through the levels into every
-		-- color. NaN fails both comparisons.
-		-- A band that is missing or absurdly large is no use either.
-		local clean = s.clean
+		-- A NaN or infinity would spread through the levels into every color,
+		-- and NaN fails both comparisons.
 		for i = 1, BANDS do
 			local b = tonumber(bands[i]) or 0
 			clean[i] = b > -huge and b < huge and clamp(b, 0, 4) or 0
@@ -1766,8 +1565,8 @@ do
 		bands = clean
 		local last = s.last_bands
 		if not s.playing then
-			-- Nothing to ease from after a break, and nothing from before it
-			-- to play late.
+			-- Nothing to ease from after a pause, nothing from before it to
+			-- play late.
 			for i = 1, BANDS do
 				last[i] = bands[i]
 				for _, slot in ipairs(s.delay_ring) do
@@ -1784,9 +1583,9 @@ do
 		end
 	end
 
-	-- In a pause everything slows down to a stop within HUSH seconds, and
-	-- then the picture stands still. cliamp redraws a paused plugin only
-	-- every 1.5 s, so anything that kept moving would jump.
+	-- In a pause everything slows to a stop within HUSH s, then the picture
+	-- stands still: cliamp redraws a paused plugin only every 1.5 s, so
+	-- anything still moving would jump.
 	local HUSH = 1
 
 	-- One tick of a pause. Returns whether anything moved.
@@ -1811,23 +1610,19 @@ end
 
 -- Drawing ----------------------------------------------------------------
 
-local draw, resize, clear, draw_glow
+local draw, resize
 local lod = 1 -- level of detail: 1 draws everything, higher numbers less
 
 do
 	-- Shades from faint to full, as the share of the way from the background
-	-- to the color. Level 7 is lightened towards white.
+	-- to the color. Level LIT is lightened towards white.
 	local SHADES = { 0.3, 0.42, 0.56, 0.72, 0.86, 1, 1 }
 	local LIT = 7
-	-- The background of a cell is the scene behind it, this far from the
-	-- terminal background towards its color.
-	local TINT = 0.55
-	local HUD_DOTS = 12
+	local TINT = 0.55 -- how far the background of a cell goes towards the scene color
 	local SCENE = 0 -- kind of a dot that stays out of the dolphins
 
 	-- Thickness of the body above and below the spine, in lengths, from the
-	-- tip of the beak (0) to the tail stock. The outline is sampled at these
-	-- places, so the beak and the melon keep their shape.
+	-- tip of the beak (0) to the tail stock.
 	local PROFILE = {
 		{ 0, 0, 0 },
 		{ 0.015, 0.006, 0.005 },
@@ -1853,7 +1648,8 @@ do
 		{ 0.94, 0.009, 0.009 },
 		{ 0.96, 0.008, 0.008 },
 	}
-	local memo = { {}, {} } -- thick by v, per side; the same v come back every frame
+	-- thick by v per side. resize clears it: the stipple samples new v.
+	local memo = { {}, {} }
 	local function thick(v, side)
 		local m = memo[side - 1][v]
 		if m then
@@ -1888,37 +1684,13 @@ do
 		NOISE[i] = hash(i, 61)
 	end
 
-	-- A 3x5 font for the few letters the display needs.
-	local FONT = {
-		B = { "110", "101", "110", "101", "110" },
-		P = { "110", "101", "110", "100", "100" },
-		M = { "101", "111", "111", "101", "101" },
-		D = { "110", "101", "101", "101", "110" },
-		R = { "110", "101", "110", "101", "101" },
-		O = { "010", "101", "101", "101", "010" },
-	}
-	-- Lit segments of a seven-segment digit.
-	local DIGITS = {
-		["0"] = "abcdef",
-		["1"] = "bc",
-		["2"] = "abged",
-		["3"] = "abgcd",
-		["4"] = "fgbc",
-		["5"] = "afgcd",
-		["6"] = "afgedc",
-		["7"] = "abc",
-		["8"] = "abcdefg",
-		["9"] = "abcdfg",
-		[" "] = "",
-	}
-
-	-- Per cell: its dots, the color and level of the brightest of them,
-	-- and its background.
+	-- Per cell: its dots, the color and level of the brightest, and its
+	-- background.
 	local dots, inks, levels, backs = {}, {}, {}, {}
 	-- The dolphins in each row of dots, with a dot of room on each side:
-	-- spans[y] holds x0, x1 and a mark of base + rank, the one in front
-	-- being rank 1. span_n[y] counts its entries. A row belongs to this
-	-- frame when span_at[y] is base, so nothing needs clearing.
+	-- spans[y] holds x0, x1 and base + rank, the one in front being rank 1.
+	-- A row belongs to this frame when span_at[y] is base, so nothing needs
+	-- clearing.
 	local spans, span_n, span_at = {}, {}, {}
 	local span_top, span_foot = 0, -1
 	local base = 0
@@ -1928,22 +1700,19 @@ do
 
 	-- Per frame.
 	local w, h, cols, rows -- panel size in dots and in cells
-	local hud_dots = 0
-	local clip = 0 -- dots below this row belong to the display
-	local surf, island = {}, {} -- in units, per dot column
-	local off = 0 -- units from the top of the scene to the top of the panel, negative
+	local surf, island = {}, {} -- in units, per column of dots
+	local off = 0 -- units from the top of the scene to the top of the panel
 	local shake = 0 -- dots the scene jumps sideways on a drop
 	local kick = 0
 	local sun_x, sun_y, sun_r = 0, 0, 0
 	local P = {} -- the color ramps of this frame
 
-	-- A row of cells that is one color with a few cells on top keeps the
-	-- color in fill_of, and the cells on top between touched_lo and
-	-- touched_hi. The next frame only has to undo those when the color
-	-- stays: most of the sky and the sea.
+	-- A row of cells in one color keeps it in fill_of, and the cells drawn
+	-- over between touched_lo and touched_hi. While the color stays, the
+	-- next frame only has to undo those: most of the sky and the sea.
 	local fill_of, touched_lo, touched_hi = {}, {}, {}
 
-	function clear()
+	local function clear()
 		for i = 1, rows * cols do
 			dots[i], inks[i], levels[i], backs[i] = 0, 0, -1, 0
 		end
@@ -1958,26 +1727,24 @@ do
 		end
 		clear()
 		spans, span_n, span_at = {}, {}, {}
+		memo = { {}, {} }
 		for x = 0, w - 1 do
 			cell_x[x], dot_x[x] = floor(x / 2), x % 2
 		end
 		for y = 0, h - 1 do
 			cell_y[y], dot_y[y] = floor(y / 4) * cols + 1, y % 4 * 2 + 1
 		end
-		hud_dots = HUD and lines >= 10 and columns >= 40 and HUD_DOTS or 0
-		-- A tall panel shows the whole scene. A flat one zooms in on the
-		-- water line, but the dolphins stay at least 26 dots long and the
-		-- pod still fits across.
-		local high = h - hud_dots
+		-- A tall panel shows the whole scene, a flat one zooms in on the water
+		-- line. The dolphins stay at least 26 dots long, and the pod fits.
 		local tall = clamp((lines - 8) / 24, 0, 1)
-		unit = high / (64 + (SCENE_H - 64) * tall)
+		unit = h / (64 + (SCENE_H - 64) * tall)
 		unit = max(unit, 26 / LEN)
 		local total = 0
 		for i = 1, POD do
 			total = total + size_of(i)
 		end
 		unit = max(0.05, min(unit, w / (total * LEN)))
-		view_h = high / unit
+		view_h = h / unit
 		view_top = HORIZON - (0.35 + (HORIZON / SCENE_H - 0.35) * tall) * view_h
 		scene_w = w / unit
 		sea_floor = view_top + view_h
@@ -1995,7 +1762,6 @@ do
 		return key(r, g, bl)
 	end
 
-	-- The keys of color c at all levels.
 	local function ramp(c)
 		local t = {}
 		for level = 1, LIT do
@@ -2006,15 +1772,11 @@ do
 
 	-- The background key for a scene color.
 	local function tint(c)
-		local b = C.back
-		return key(b[1] + (c[1] - b[1]) * TINT, b[2] + (c[2] - b[2]) * TINT, b[3] + (c[3] - b[3]) * TINT)
+		return mix_key(C.back, c, TINT)
 	end
 
-	-- Sets the dot at x, y (in dots). A cell keeps the color of its
-	-- brightest dot. kind is SCENE for a dot that stays out of the dolphins,
-	-- the rank of a dolphin for one of its own dots, or nil.
-	-- Whether a dolphin in front of kind has the dot at xi, yi. Any dolphin
-	-- does for the scene.
+	-- Whether a dolphin in front of kind has the dot at xi, yi. For the
+	-- scene, any dolphin does.
 	local function taken(xi, yi, kind)
 		local sp = spans[yi]
 		for j = 1, span_n[yi], 3 do
@@ -2025,8 +1787,11 @@ do
 		return false
 	end
 
+	-- Sets the dot at x, y in dots; a cell takes the color of its brightest
+	-- dot. kind is SCENE for a dot that stays out of the dolphins, the rank
+	-- of a dolphin for one of its own, or nil.
 	local function put(x, y, k, level, kind)
-		if x >= 0 and x < w and y >= 0 and y < clip then
+		if x >= 0 and x < w and y >= 0 and y < h then
 			local xi, yi = floor(x), floor(y)
 			if kind and span_at[yi] == base and taken(xi, yi, kind) then
 				return
@@ -2047,7 +1812,7 @@ do
 		return level < 1 and 0 or min(LIT, level)
 	end
 
-	-- A dot of the scene at x, y in units, in ramp r at a level.
+	-- A dot of the scene at x, y in units, in ramp r.
 	local function sdot(x, y, r, level)
 		level = rank_of(level)
 		if level > 0 then
@@ -2065,7 +1830,7 @@ do
 		local sh = kind == SCENE and shake or 0
 		x0, y0, x1, y1 = x0 * unit + sh, (y0 - off) * unit, x1 * unit + sh, (y1 - off) * unit
 		local n = floor(max(abs(x1 - x0), abs(y1 - y0))) + 1
-		if not (n <= 4 * (w + h)) then
+		if not (n <= 4 * (w + h)) then -- also NaN
 			return
 		end
 		local dx, dy = (x1 - x0) / n, (y1 - y0) / n
@@ -2078,11 +1843,10 @@ do
 		return surf[clamp(floor(x * unit), 0, w - 1)]
 	end
 
-	-- Sun -------------------------------------------------------------------
+	-- Sun and islands ------------------------------------------------------
 
 	-- The color of the sun in the row at y units, or nil in a gap between
-	-- its bands. The classic sunset has bands that open towards the bottom
-	-- and slide down slowly.
+	-- its bands, which slide down with the floor.
 	local function sun_row(y)
 		if sun_style == "stripes" then
 			local v = (y - (sun_y - sun_r * 0.35)) / (sun_r * 1.2)
@@ -2094,7 +1858,7 @@ do
 		return mix(c, C.hot, 0.35 * s.drop)
 	end
 
-	-- Islands far out on the horizon. They move with a tenth of the camera.
+	-- Islands on the horizon. They move with a tenth of the camera.
 	local function islands(fn)
 		local n = clamp(floor(scene_w / 120), 3, 8)
 		local span = scene_w + 260
@@ -2105,8 +1869,8 @@ do
 		end
 	end
 
-	-- How high island k stands at x, from 0 to 1: a hill, a lower shoulder
-	-- on one side of it and a flat beach around both.
+	-- How high island k stands at x, 0..1: a hill, a lower shoulder on one
+	-- side and a flat beach around both.
 	local function island_lift(x, cx, wide, k)
 		local u = (x - cx) / (wide / 2)
 		if u <= -1 or u >= 1 then
@@ -2125,37 +1889,18 @@ do
 		return y
 	end
 
-	-- Dolphins ----------------------------------------------------------
+	-- Dolphins -------------------------------------------------------------
 
-	-- The joints of a dolphin on the panel, with the stroke of the flukes
-	-- on them as small turns of the joints, so the body keeps its length.
-	-- ang[k] is the direction from joint k towards the head.
+	-- The joints of a dolphin on the panel. The stroke of the flukes turns
+	-- the joints a little, so the body keeps its length. ang[k] points from
+	-- joint k towards the head.
 	local jx, jy, ang = {}, {}, {}
 	local BEND, MID = 0.7, floor(NODES / 2) + 1
 	local sx, sy = {}, {}
 
 	local function joints(d)
-		local L = LEN * d.size
-		local seg = L / (NODES - 1)
-		local tx, ty, i = d.trail_x, d.trail_y, d.head
-		local px, py = tx[i], ty[i]
-		jx[1], jy[1] = px, py
-		local k, need, walked = 2, seg, 0
-		for _ = 1, TRAIL - 1 do
-			if k > NODES then
-				break
-			end
-			local j = (i - 2) % TRAIL + 1
-			local qx, qy = tx[j], ty[j]
-			local dx, dy = qx - px, qy - py
-			local dl = sqrt(dx * dx + dy * dy)
-			while k <= NODES and walked + dl >= need do
-				local f = dl > 0 and (need - walked) / dl or 0
-				jx[k], jy[k] = px + dx * f, py + dy * f
-				k, need = k + 1, need + seg
-			end
-			walked, px, py, i = walked + dl, qx, qy, j
-		end
+		local seg = LEN * d.size / (NODES - 1)
+		local k = walk(d, seg, NODES, jx, jy)
 		-- The path ran out: go on straight.
 		while k <= NODES do
 			local ax, ay = jx[k - 1] - (jx[k - 2] or jx[k - 1] + seg), jy[k - 1] - (jy[k - 2] or jy[k - 1])
@@ -2169,14 +1914,11 @@ do
 		for k2 = 2, NODES do
 			sx[k2], sy[k2] = jx[k2 - 1] - jx[k2], jy[k2 - 1] - jy[k2]
 		end
-		local shift_x = s.vis + d.ahead
-		jx[1] = jx[1] - shift_x
-		-- The path can turn tighter than a body bends: at the top of a high
-		-- leap, where it barely moves forward, the head would fold over. So
-		-- the turn of each part against the middle of the body is scaled
-		-- down until the body arches at most BEND either way. It turns about
-		-- its middle, the way a leaping dolphin tips over. A somersault keeps
-		-- the full curl.
+		jx[1] = jx[1] - (s.vis + d.ahead)
+		-- At the top of a high leap the path turns tighter than a body bends,
+		-- and the head would fold over. So the turn of each part against the
+		-- middle is scaled down to at most BEND either way, and it tips over
+		-- about its middle like a leaping dolphin. A somersault keeps the curl.
 		local prev
 		for k2 = 2, NODES do
 			local a = atan2(sy[k2], sx[k2])
@@ -2208,8 +1950,8 @@ do
 		ang[1] = ang[2]
 	end
 
-	-- A point at share v along the body and off lengths away from the
-	-- spine, towards the back, and back lengths towards the tail.
+	-- A point at share v along the body, off lengths from the spine towards
+	-- the back and back lengths towards the tail.
 	local function body_at(v, L, o, back)
 		local f = v * (NODES - 1) + 1
 		local k = min(NODES - 1, floor(f))
@@ -2223,12 +1965,11 @@ do
 
 	local ox, oy = {}, {} -- the outline, in units
 	local px, py = {}, {} -- and in dots
-
 	local glow_air, glow_sea, glow_share = {}, {}, {}
 	local cross = {} -- where the outline crosses a row of dots
 
-	-- Marks the dots under the outline and one around it, row by row, so
-	-- the scene and the dolphins further back stay out.
+	-- Marks the dots under the outline and one around it, so the scene and
+	-- the dolphins further back stay out.
 	local function claim(n, rank, d)
 		local top, foot = huge, -huge
 		for i = 1, n do
@@ -2238,21 +1979,17 @@ do
 			return
 		end
 		local mark = base + rank
-		-- The glow behind it: lighter than the water, stronger for the one
-		-- in front.
+		-- The glow behind it, stronger for the one in front.
 		local tint_air, tint_sea = mix(C.dolphin, C.belly, 0.25), mix(C.dolphin, C.sea, 0.4)
-		local b = C.back
-		glow_air[rank] = mix(b, tint_air, 0.7)
-		glow_sea[rank] = mix(b, tint_sea, 0.7)
+		glow_air[rank] = mix(C.back, tint_air, 0.7)
+		glow_sea[rank] = mix(C.back, tint_sea, 0.7)
 		glow_share[rank] = 0.25 + 0.2 * d.size
-		-- Every other row of dots is scanned; the row under it takes the
-		-- same span. That is a dot off at most, and the mask has a dot of
-		-- room anyway.
-		for y = max(0, floor(top) - 1), min(clip - 1, floor(foot) + 1), 2 do
-			-- Where the outline crosses this row, sorted. The body lies
-			-- between the first and the second crossing, the third and the
-			-- fourth, and so on, so the notch of the flukes and the space
-			-- under the fin stay free.
+		-- Every other row is scanned and the next takes the same span: a dot
+		-- off at most, and the mask has a dot of room.
+		for y = max(0, floor(top) - 1), min(h - 1, floor(foot) + 1), 2 do
+			-- The body lies between the first and second crossing of the
+			-- outline, the third and fourth, and so on, so the notch of the
+			-- flukes stays free.
 			local cy = y + 1
 			local m = 0
 			local fx, fy = px[n], py[n]
@@ -2272,7 +2009,7 @@ do
 			end
 			for j = 1, m - 1, 2 do
 				local x0, x1 = max(0, floor(cross[j]) - 1), min(w - 1, floor(cross[j + 1]) + 1)
-				for yy = y, min(clip - 1, y + 1) do
+				for yy = y, min(h - 1, y + 1) do
 					if span_at[yy] ~= base then
 						span_at[yy], span_n[yy] = base, 0
 						spans[yy] = spans[yy] or {}
@@ -2286,8 +2023,8 @@ do
 		end
 	end
 
-	-- Builds the outline of d: along the back with the dorsal fin, round
-	-- the flukes and back along the belly.
+	-- The outline runs along the back with the dorsal fin, round the flukes
+	-- and back along the belly.
 	local UPPER = {}
 	for _, row in ipairs(PROFILE) do
 		if row[1] <= 0.42 or row[1] >= 0.58 then
@@ -2298,32 +2035,27 @@ do
 	local function outline(d)
 		local L = LEN * d.size
 		local n = 0
-		for _, v in ipairs(UPPER) do
+		local function at(v, o, back)
 			n = n + 1
-			ox[n], oy[n] = body_at(v, L, thick(v, 2))
+			ox[n], oy[n] = body_at(v, L, o, back)
+		end
+		for _, v in ipairs(UPPER) do
+			at(v, thick(v, 2))
 			if v == 0.42 then
 				-- The dorsal fin, swept back, with a hollow trailing edge.
-				n = n + 1
-				ox[n], oy[n] = body_at(0.63, L, thick(0.63, 2) + 0.11)
-				n = n + 1
-				ox[n], oy[n] = body_at(0.6, L, thick(0.6, 2) + 0.045)
-				n = n + 1
-				ox[n], oy[n] = body_at(0.58, L, thick(0.58, 2))
+				at(0.63, thick(0.63, 2) + 0.11)
+				at(0.6, thick(0.6, 2) + 0.045)
+				at(0.58, thick(0.58, 2))
 			end
 		end
 		local upper = n
-		-- The flukes seen a bit from the side: the upper lobe larger than
-		-- the lower, with a notch.
-		n = n + 1
-		ox[n], oy[n] = body_at(1, L, 0.08, 0.06)
-		n = n + 1
-		ox[n], oy[n] = body_at(1, L, 0, 0.015)
-		n = n + 1
-		ox[n], oy[n] = body_at(1, L, -0.05, 0.06)
+		-- The flukes a bit from the side: the upper lobe larger, with a notch.
+		at(1, 0.08, 0.06)
+		at(1, 0, 0.015)
+		at(1, -0.05, 0.06)
 		for i = #PROFILE, 1, -1 do
 			local v = PROFILE[i][1]
-			n = n + 1
-			ox[n], oy[n] = body_at(v, L, -thick(v, 3))
+			at(v, -thick(v, 3))
 		end
 		for i = 1, n do
 			px[i], py[i] = ox[i] * unit, (oy[i] - off) * unit
@@ -2331,19 +2063,17 @@ do
 		return n, upper
 	end
 
-	-- Draws d. Its body was claimed already; rank keeps the dolphins in
-	-- front on top.
+	-- Draws d after its body was claimed. rank keeps the ones in front on top.
 	local function draw_dolphin(d, rank)
 		local L = LEN * d.size
 		joints(d)
 		local n, upper = outline(d)
-		-- The one in front is brighter, those far away are paler.
+		-- The one in front is brighter, the far ones paler.
 		local lift = floor(1.5 * kick + 0.5) + (d.size >= 1.4 and 1 or d.size < 0.8 and -1 or 0)
 		local hat = s.clock - s.hat_at < 0.12
 		local wobble = s.time * 4
 
-		-- Above the water a dolphin is bright and warm; under it, cooler,
-		-- dimmer and a little wavy, as if seen through the water.
+		-- Above the water bright and warm, under it cooler and a little wavy.
 		local function edge(x0, y0, x1, y1, bright)
 			local mx = (x0 + x1) / 2
 			if (y0 + y1) / 2 < surf_at(mx) then
@@ -2354,7 +2084,7 @@ do
 			end
 		end
 
-		-- The afterimage of the back while it moves fast on the panel.
+		-- The afterimage of the back while it moves fast.
 		if lod < 3 and d.ghost_n > 0 then
 			local moved = abs(d.ghost_x[1] - jx[1]) + abs(d.ghost_y[1] - jy[1])
 			if moved > 1.5 then
@@ -2391,11 +2121,9 @@ do
 			end
 		end
 
-		-- Stipple that belongs to the body, so it moves with it: dense on
-		-- the light belly, sparse on the dark back.
+		-- Stipple that moves with the body: dense on the belly, sparse on the
+		-- back, and as many dots for any size.
 		if lod < 4 then
-			-- The same number of dots for any size, so a large dolphin
-			-- costs no more.
 			local step = 1.5 * max(1, sqrt(L * unit / 140))
 			local step_v = step / (L * unit)
 			local step_t = step / unit
@@ -2412,11 +2140,7 @@ do
 					end
 					if NOISE[(iv * 7 + it * 131 + d.i * 977) % 4096 + 1] < density then
 						local x, y = body_at(v, L, t / L)
-						if y < surf_at(x) then
-							line(x, y, x, y, P.belly, 3, 1, rank)
-						else
-							line(x, y, x, y, P.belly, 2, 1, rank)
-						end
+						line(x, y, x, y, P.belly, y < surf_at(x) and 3 or 2, 1, rank)
 					end
 				end
 			end
@@ -2435,12 +2159,11 @@ do
 			end
 		end
 
-		-- An eye, as a dot left out, once the head is large enough to have
-		-- room for it.
+		-- An eye, as a dot left out, once the head has room for it.
 		if L * unit > 60 then
 			local ex2, ey2 = body_at(0.1, L, 0.012)
 			local x, y = floor(ex2 * unit), floor((ey2 - off) * unit)
-			if x >= 0 and x < w and y >= 0 and y < clip then
+			if x >= 0 and x < w and y >= 0 and y < h then
 				local c, bit = cell_y[y] + cell_x[x], dot_y[y] + dot_x[x]
 				if HAS[dots[c] * 8 + bit] then
 					dots[c] = dots[c] - DOT[bit]
@@ -2448,16 +2171,15 @@ do
 			end
 		end
 
-		-- Keep the back for the afterimage of the next frame.
 		for i = 1, upper do
 			d.ghost_x[i], d.ghost_y[i] = ox[i], oy[i]
 		end
 		d.ghost_n = upper
 	end
 
-	-- Scene -------------------------------------------------------------
+	-- Background ----------------------------------------------------------
 
-	-- Fills row of cells with key k, starting after cell first.
+	-- Fills a row of cells with key k, starting after cell first.
 	local function fill_row(row, first, k)
 		if fill_of[row] == k then
 			for col = touched_lo[row], touched_hi[row] do
@@ -2477,9 +2199,6 @@ do
 	end
 
 	local function draw_ground()
-		local back = C.back
-		local br, bgr, bb = back[1], back[2], back[3]
-		local hud_key = key(br + (C.deep[1] - br) * 0.3, bgr + (C.deep[2] - bgr) * 0.3, bb + (C.deep[3] - bb) * 0.3)
 		local low_surf, high_surf, low_island = huge, -huge, huge
 		for x = 1, w - 1, 2 do
 			low_surf, high_surf = min(low_surf, surf[x]), max(high_surf, surf[x])
@@ -2490,119 +2209,106 @@ do
 		local c = 0
 		for row = 0, rows - 1 do
 			local y = (row * 4 + 2) / unit + off
-			if row * 4 >= clip then
-				fill_row(row, c, hud_key)
+			local u = clamp(y / HORIZON, 0, 1)
+			local v = clamp((y - HORIZON) / (sea_floor - HORIZON), 0, 1)
+			local sky = mix(mix(C.sky, C.horizon, u ^ 1.6), C.drop, 0.3 * s.drop * u * u)
+			local sea = mix(mix(C.sea, C.deep, v ^ 0.6), C.drop, 0.18 * s.drop * (1 - v))
+			if y > grid_top then
+				-- The floor glows in the color of the grid towards the front.
+				sea = mix(sea, C.grid, (0.2 + 0.22 * kick) * ((y - grid_top) / (sea_floor - grid_top)) ^ 1.5)
+			end
+			local sky_k, sea_k = tint(sky), tint(sea)
+			local top, bottom = y - half, y + half
+			-- The sun tints only cells wholly inside it and not in a gap
+			-- between its bands. Its dots draw the edge.
+			local sun_k, sun_c, sun_l, sun_r2 = nil, nil, 1, 0
+			local dt, db = top - sun_y, bottom - sun_y
+			if dt * dt < sun_r * sun_r and db * db < sun_r * sun_r then
+				local sc = sun_row(y)
+				if sc and sun_row(top) and sun_row(bottom) then
+					local reach = sqrt(sun_r * sun_r - max(dt * dt, db * db))
+					sun_k, sun_c = tint(sc), sc
+					sun_l, sun_r2 = (sun_x - reach) * unit / 2, (sun_x + reach) * unit / 2 - 1
+				end
+			end
+			if top > high_surf then
+				fill_row(row, c, sea_k)
 				c = c + cols
+			elseif bottom < low_surf and bottom < low_island then
+				local first = c
+				fill_row(row, first, sky_k)
+				c = c + cols
+				if sun_k then
+					local from, to = max(0, ceil(sun_l)), min(cols - 1, floor(sun_r2))
+					touch(row, from, to)
+					for col = from, to do
+						backs[first + col + 1] = sun_k
+					end
+				end
 			else
-				local u = clamp(y / HORIZON, 0, 1)
-				local v = clamp((y - HORIZON) / (sea_floor - HORIZON), 0, 1)
-				local sky = mix(mix(C.sky, C.horizon, u ^ 1.6), C.drop, 0.3 * s.drop * u * u)
-				local sea = mix(mix(C.sea, C.deep, v ^ 0.6), C.drop, 0.18 * s.drop * (1 - v))
-				if y > grid_top then
-					-- The floor glows in the color of the grid towards the
-					-- front.
-					sea = mix(sea, C.grid, (0.2 + 0.22 * kick) * ((y - grid_top) / (sea_floor - grid_top)) ^ 1.5)
-				end
-				local sky_k, sea_k = tint(sky), tint(sea)
-				local top, bottom = y - half, y + half
-				-- The sun tints only cells that lie wholly inside it and not
-				-- in a gap between its bands. Its edge is drawn by its dots.
-				local sun_k, sun_c, sun_l, sun_r2 = nil, nil, 1, 0
-				local dt, db = top - sun_y, bottom - sun_y
-				if dt * dt < sun_r * sun_r and db * db < sun_r * sun_r then
-					local sc = sun_row(y)
-					if sc and sun_row(top) and sun_row(bottom) then
-						local reach = sqrt(sun_r * sun_r - max(dt * dt, db * db))
-						sun_k, sun_c = tint(sc), sc
-						sun_l, sun_r2 = (sun_x - reach) * unit / 2, (sun_x + reach) * unit / 2 - 1
-					end
-				end
-				if top > high_surf then
-					fill_row(row, c, sea_k)
-					c = c + cols
-				elseif bottom < low_surf and bottom < low_island then
-					local first = c
-					fill_row(row, first, sky_k)
-					c = c + cols
-					if sun_k then
-						touch(row, max(0, math.ceil(sun_l)), min(cols - 1, floor(sun_r2)))
-						for col = max(0, math.ceil(sun_l)), min(cols - 1, floor(sun_r2)) do
-							backs[first + col + 1] = sun_k
-						end
-					end
-				else
-					local shade = mix(sky, back, 0.45)
-					local shadow_k = tint(shade)
-					local steps, rims = {}, {}
-					fill_of[row] = nil
-					for col = 0, cols - 1 do
-						c = c + 1
-						local x = col * 2 + 1
-						local sf = surf[x]
-						local k
-						local it = island[x]
-						if top >= sf then
-							k = sea_k
-						elseif bottom <= sf then
-							if top >= it then
-								k = shadow_k
-							elseif bottom > it then
-								-- The top of an island runs through the cell: as
-								-- much shade as lies below it.
-								local q = floor((bottom - it) / (bottom - top) * 6 + 0.5)
-								local up = sky
-								if sun_k and col >= sun_l and col <= sun_r2 then
-									up, q = sun_c, q + 7
-								end
-								k = rims[q]
-								if not k then
-									k = tint(mix(up, shade, q % 7 / 6))
-									rims[q] = k
-								end
-							elseif sun_k and col >= sun_l and col <= sun_r2 then
-								k = sun_k
-							else
-								k = sky_k
-							end
-						else
-							-- The water line runs through the cell: as much
-							-- sea as lies below it, and above it sky or the
-							-- foot of an island.
-							local q = floor((bottom - sf) / (bottom - top) * 8 + 0.5)
+				local shade = mix(sky, C.back, 0.45)
+				local shadow_k = tint(shade)
+				local steps, rims = {}, {}
+				fill_of[row] = nil
+				for col = 0, cols - 1 do
+					c = c + 1
+					local x = col * 2 + 1
+					local sf, it = surf[x], island[x]
+					local k
+					if top >= sf then
+						k = sea_k
+					elseif bottom <= sf then
+						if top >= it then
+							k = shadow_k
+						elseif bottom > it then
+							-- The top of an island runs through the cell: as much
+							-- shade as lies below it.
+							local q = floor((bottom - it) / (bottom - top) * 6 + 0.5)
 							local up = sky
-							if it <= top then
-								up, q = shade, q + 9
+							if sun_k and col >= sun_l and col <= sun_r2 then
+								up, q = sun_c, q + 7
 							end
-							k = steps[q]
+							k = rims[q]
 							if not k then
-								local f = q % 9 / 8
-								local r = up[1] + (sea[1] - up[1]) * f
-								local g = up[2] + (sea[2] - up[2]) * f
-								local bl = up[3] + (sea[3] - up[3]) * f
-								k = key(br + (r - br) * TINT, bgr + (g - bgr) * TINT, bb + (bl - bb) * TINT)
-								steps[q] = k
+								k = tint(mix(up, shade, q % 7 / 6))
+								rims[q] = k
 							end
+						elseif sun_k and col >= sun_l and col <= sun_r2 then
+							k = sun_k
+						else
+							k = sky_k
 						end
-						backs[c] = k
+					else
+						-- The water line runs through the cell: as much sea as
+						-- lies below it, above it sky or the foot of an island.
+						local q = floor((bottom - sf) / (bottom - top) * 8 + 0.5)
+						local up = sky
+						if it <= top then
+							up, q = shade, q + 9
+						end
+						k = steps[q]
+						if not k then
+							k = tint(mix(up, sea, q % 9 / 8))
+							steps[q] = k
+						end
 					end
+					backs[c] = k
 				end
 			end
 		end
 	end
 
-	-- A dolphin has a glow behind it, in each cell as strong as the share
-	-- of the cell it covers. So its edge is soft and it stands out from the
-	-- water without a block around it. Most cells share their background,
+	-- A glow behind each dolphin, in each cell as strong as the share of the
+	-- cell it covers, so its edge is soft. Most cells share a background,
 	-- so the mixed colors are kept per frame.
 	local runs, edges, glow_keys = {}, {}, {}
 	local glow_frame = -1
 
-	function draw_glow()
+	local function draw_glow()
 		if glow_frame ~= base then
 			glow_keys, glow_frame = {}, base
 		end
-		-- No dolphin on the panel: the bounds are still infinite, and a loop
-		-- over them would never end.
+		-- No dolphin on the panel: the bounds are still infinite.
 		if span_top > span_foot then
 			return
 		end
@@ -2610,13 +2316,13 @@ do
 			-- Dots inside per cell: a run of whole cells per row of dots,
 			-- added up as differences, and the cells at the ends one by one.
 			local lo, hi = cols, -1
-			for y = r * 4, min(clip - 1, r * 4 + 3) do
+			for y = r * 4, min(h - 1, r * 4 + 3) do
 				if span_at[y] == base then
 					local sp = spans[y]
 					for j = 1, span_n[y], 3 do
 						local a, b = sp[j] + 1, sp[j + 1] - 1
 						local first, last = floor(a / 2), floor(b / 2)
-						local whole_l, whole_r = math.ceil(a / 2), floor((b + 1) / 2) - 1
+						local whole_l, whole_r = ceil(a / 2), floor((b + 1) / 2) - 1
 						if whole_l <= whole_r then
 							runs[whole_l] = (runs[whole_l] or 0) + 2
 							runs[whole_r + 1] = (runs[whole_r + 1] or 0) - 2
@@ -2631,8 +2337,8 @@ do
 					end
 				end
 			end
-			-- Whose glow: the one in front in the middle of the cells.
-			local mid = min(clip - 1, r * 4 + 1)
+			-- The glow is that of the one in front in the middle of the cells.
+			local mid = min(h - 1, r * 4 + 1)
 			local sp, sn = span_at[mid] == base and spans[mid], span_at[mid] == base and span_n[mid] or 0
 			local y = (r * 4 + 2) / unit + off
 			if hi >= lo then
@@ -2656,15 +2362,12 @@ do
 					end
 					local c = r * cols + col + 1
 					local air = y < surf[col * 2 + 1]
-					-- Not a whole number: gopher-lua would grow the array part
-					-- of the table up to a whole number key.
+					-- + 0.5: no integer key, see escapes.
 					local id = ((backs[c] * 9 + min(8, n)) * 2 + (air and 1 or 0)) * 8 + rank + 0.5
 					local k = glow_keys[id]
 					if not k then
 						local g = air and glow_air[rank] or glow_sea[rank]
-						local t = glow_share[rank] * min(1, n / 8)
-						local cr, cg, cb = channels(backs[c])
-						k = key(cr + (g[1] - cr) * t, cg + (g[2] - cg) * t, cb + (g[3] - cb) * t)
+						k = mix_key({ channels(backs[c]) }, g, glow_share[rank] * min(1, n / 8))
 						glow_keys[id] = k
 					end
 					backs[c] = k
@@ -2673,23 +2376,22 @@ do
 		end
 	end
 
+	-- Sky ----------------------------------------------------------------
+
 	local row_l, row_r, row_y, row_k, row_d = {}, {}, {}, {}, {} -- the sun in the four rows of a cell
 	local busy_l, busy_r = 0, 0 -- where dolphins are in those rows, in dots
 	local done, done_mark = {}, 0 -- cells of the sun set whole, by row of cells
 
+	-- The busiest part of a frame, but the picture is built around it, so
+	-- it stays at every level of detail. Cells wholly in the disc get all
+	-- eight dots at once, dots one by one go only along its edge, its gaps,
+	-- the water and the dolphins.
 	local function draw_sun()
-		-- The disc is drawn with dots on top of its own glow. Cells that
-		-- lie wholly in it get all eight dots at once; dots one by one
-		-- only along its edge, its gaps and the water. This is the
-		-- busiest part of the frame, but the picture is built around it,
-		-- so it stays at every level of detail.
 		local level = min(LIT, 5 + floor(kick + 1.5 * s.drop + 0.5))
 		local crater = sun_style == "moon"
 		local r0 = max(0, floor((sun_y - sun_r - off) * unit / 4))
-		local r1 = min(floor((clip - 1) / 4), floor((sun_y + sun_r - off) * unit / 4))
+		local r1 = min(floor((h - 1) / 4), floor((sun_y + sun_r - off) * unit / 4))
 		for r = r0, r1 do
-			-- The rows of this row of cells that have sun in them, as
-			-- the dots they set, and how far all of them reach.
 			local inner_l, inner_r, whole, bits, first, lowest = -huge, huge, not crater, 0, nil, 0
 			busy_l, busy_r = huge, -huge
 			for j = 0, 3 do
@@ -2703,8 +2405,6 @@ do
 					row_k[j], row_d[j] = ink(c, level), crater and ink(mix(c, C.sky, 0.35), level)
 					inner_l, inner_r = max(inner_l, row_l[j]), min(inner_r, row_r[j])
 					bits, first, lowest = bits + DOT[j * 2 + 1] + DOT[j * 2 + 2], first or j, yu
-					-- Where dolphins are in this row, the dots go one by
-					-- one.
 					if span_at[y] == base then
 						local sp = spans[y]
 						for m = 1, span_n[y], 3 do
@@ -2715,10 +2415,9 @@ do
 					row_k[j] = nil
 				end
 			end
-			-- Whole cells are marked done in this row of cells.
 			done_mark = done_mark + 1
 			if whole and first then
-				for col = max(0, math.ceil(inner_l / 2)), min(cols - 1, floor((inner_r + 1) / 2) - 1) do
+				for col = max(0, ceil(inner_l / 2)), min(cols - 1, floor((inner_r + 1) / 2) - 1) do
 					local x = col * 2
 					local c = r * cols + col + 1
 					if
@@ -2748,10 +2447,7 @@ do
 						if done[cell_x[x]] ~= done_mark then
 							if yu < surf[x] and yu < island[x] and not (busy and taken(x, y, SCENE)) then
 								local kk = k
-								if
-									crater
-									and NOISE[(floor(x / unit / 3) * 7 + floor(yu / 3) * 131) % 4096 + 1] < 0.18
-								then
+								if crater and NOISE[(floor(x / unit / 3) * 7 + floor(yu / 3) * 131) % 4096 + 1] < 0.18 then
 									kk = dark
 								end
 								local cell, bit = cy + cell_x[x], by + dot_x[x]
@@ -2766,6 +2462,34 @@ do
 						end
 					end
 				end
+			end
+		end
+	end
+
+	local function palm(cx, wide, high, k, n, sway)
+		local bx = cx + (hash(k * 2 + n, 73) - 0.5) * wide * 0.45
+		local by = HORIZON - high * island_lift(bx, cx, wide, k) + 0.5
+		local tall = (n == 1 and 11 or 8) + 4 * hash(k * 2 + n, 75)
+		local lean = (hash(k * 2 + n, 76) - 0.5) * 0.9 * tall
+		local bend = lean + sway * (1 + 0.4 * n)
+		-- The trunk bends more towards the top.
+		local ex, ey = bx, by
+		for i = 1, 5 do
+			local t = i / 5
+			local x, y = bx + bend * t * t, by - tall * t
+			line(ex, ey, x, y, P.edge, 2, 1, SCENE)
+			ex, ey = x, y
+		end
+		-- The fronds arc out and hang down at the ends.
+		for f = 0, 5 do
+			local a = -pi * (0.08 + 0.84 * f / 5) + sway * 0.06
+			local reach = tall * (0.5 + 0.12 * (1 - abs(f - 2.5) / 2.5))
+			local vx, vy = cos(a) * reach / 4, sin(a) * reach / 4 - 0.6
+			local x, y = ex, ey
+			for _ = 1, 4 do
+				vy = vy + reach * 0.1
+				line(x, y, x + vx, y + vy, P.edge, 2, 1, SCENE)
+				x, y = x + vx, y + vy
 			end
 		end
 	end
@@ -2811,34 +2535,9 @@ do
 					end
 				end
 			end
-			if k % 3 == 0 or lod >= 4 then
-				return
-			end
-			for n = 1, wide > 58 and 2 or 1 do
-				local bx = cx + (hash(k * 2 + n, 73) - 0.5) * wide * 0.45
-				local by = HORIZON - high * island_lift(bx, cx, wide, k) + 0.5
-				local tall = (n == 1 and 11 or 8) + 4 * hash(k * 2 + n, 75)
-				local lean = (hash(k * 2 + n, 76) - 0.5) * 0.9 * tall
-				local bend = lean + sway * (1 + 0.4 * n)
-				-- The trunk bends more towards the top.
-				local ex, ey = bx, by
-				for i = 1, 5 do
-					local t = i / 5
-					local x, y = bx + bend * t * t, by - tall * t
-					line(ex, ey, x, y, P.edge, 2, 1, SCENE)
-					ex, ey = x, y
-				end
-				-- The fronds arc out and hang down at the ends.
-				for f = 0, 5 do
-					local a = -pi * (0.08 + 0.84 * f / 5) + sway * 0.06
-					local reach = tall * (0.5 + 0.12 * (1 - abs(f - 2.5) / 2.5))
-					local vx, vy = cos(a) * reach / 4, sin(a) * reach / 4 - 0.6
-					local x, y = ex, ey
-					for _ = 1, 4 do
-						vy = vy + reach * 0.1
-						line(x, y, x + vx, y + vy, P.edge, 2, 1, SCENE)
-						x, y = x + vx, y + vy
-					end
+			if k % 3 ~= 0 and lod < 4 then
+				for n = 1, wide > 58 and 2 or 1 do
+					palm(cx, wide, high, k, n, sway)
 				end
 			end
 		end)
@@ -2857,12 +2556,12 @@ do
 		end
 	end
 
-	-- The floor of the sea is a neon grid in perspective, like on the cover
-	-- of a synthwave record. Depth z runs from 1 at the bottom of the panel
-	-- to FAR at the top of the floor. The lines along the depth belong to
-	-- the world, so their near ends pass quickly and their far ends slowly as
-	-- the camera travels. The lines across come towards the camera and bend
-	-- with the spectrum.
+	-- Water ----------------------------------------------------------------
+
+	-- The floor is a neon grid in perspective. Depth z runs from 1 at the
+	-- bottom of the panel to FAR at the top of the floor. The lines along
+	-- the depth belong to the world, so their near ends pass quickly; the
+	-- lines across come closer and bend with the spectrum.
 	local FAR, GAP, SPREAD = GRID_FAR, 34, 1.6
 
 	local function draw_grid()
@@ -2879,7 +2578,7 @@ do
 		if lod < 4 then
 			local gap = lod >= 3 and 2 * GAP or GAP
 			local first = floor((s.cam - (cx + 10) * FAR / SPREAD) / gap)
-			local last = math.ceil((s.cam + (scene_w - cx + 10) * FAR / SPREAD) / gap)
+			local last = ceil((s.cam + (scene_w - cx + 10) * FAR / SPREAD) / gap)
 			for k = first, last do
 				local a = (k * gap - s.cam) * SPREAD
 				-- Where the line enters the panel, from the front.
@@ -2898,8 +2597,7 @@ do
 				end
 			end
 		end
-		-- Far back the lines across would run into each other, so they end
-		-- before the middle of the depth.
+		-- Far back the lines across would run into each other.
 		for i = 0, GRID_LINES - 1 do
 			local z = 1 + (i * GRID_STEP - s.grid) % (FAR - 1)
 			if z <= 3.4 then
@@ -2926,8 +2624,8 @@ do
 		local hat = s.clock - s.hat_at < 0.15 and s.hat_strength or 0
 		local wide = scene_w / 220
 		draw_grid()
-		-- The reflection of the sun is the equalizer of a car stereo: one
-		-- broken line per band, as long as the band is loud.
+		-- The reflection of the sun is an equalizer: one broken line per band,
+		-- as long as the band is loud.
 		local top = surf_at(sun_x)
 		for i = 1, BANDS do
 			local half = s.level[i] * sun_r * (0.9 - i * 0.04)
@@ -2967,8 +2665,7 @@ do
 					end
 				end
 			end
-			-- Streaks in the water close to the camera. They get longer
-			-- with its speed.
+			-- Streaks close to the camera, longer the faster it goes.
 			local len = 2 + s.speed * 0.18
 			for i = 1, clamp(floor(18 * wide), 10, 40) do
 				local x = (hash(i, 90) * (scene_w + 60) - s.cam * 1.35) % (scene_w + 60) - 30
@@ -2987,14 +2684,10 @@ do
 				put(x + shake, y + 2 * unit, below_k, 2, SCENE)
 			end
 		end
-		-- Glitter under the sun. A hi-hat lights it up.
+		-- Glitter under the sun, lit up by a hi-hat.
 		for g = 1, lod >= 3 and 45 or 90 do
 			local x = sun_x + (hash(g, 20) - 0.5) * sun_r * 3.4
-			if
-				x >= 0
-				and x < scene_w
-				and hash(g + floor(s.time * 8) * 0.71 + s.hat_count * 7, 22) < 0.22 + 0.5 * hat
-			then
+			if x >= 0 and x < scene_w and hash(g + floor(s.time * 8) * 0.71 + s.hat_count * 7, 22) < 0.22 + 0.5 * hat then
 				local y = surf_at(x) - 1 - hash(g, 21) * 2.5
 				if hash(g, 23 + s.hat_count % 5) < hat * 0.8 then
 					sdot(x, y, P.hot, LIT)
@@ -3003,7 +2696,7 @@ do
 				end
 			end
 		end
-		-- A drop throws up dozens at once; the newest dozen are plenty.
+		-- A drop throws up dozens of ripples at once; the newest dozen will do.
 		local segments = lod >= 2 and 12 or 20
 		local ripples = s.ripples
 		for i = max(1, #ripples - 11), #ripples do
@@ -3015,16 +2708,8 @@ do
 			local lv = 1 + 3 * left * min(1.3, r.power)
 			for k = 0, segments - 1, 2 do
 				local a0, a1 = k / segments * TAU, (k + 1) / segments * TAU
-				line(
-					cx + cos(a0) * rad,
-					HORIZON + sin(a0) * ry,
-					cx + cos(a1) * rad,
-					HORIZON + sin(a1) * ry,
-					P.foam,
-					lv,
-					1,
-					SCENE
-				)
+				local x0, y0 = cx + cos(a0) * rad, HORIZON + sin(a0) * ry
+				line(x0, y0, cx + cos(a1) * rad, HORIZON + sin(a1) * ry, P.foam, lv, 1, SCENE)
 			end
 		end
 	end
@@ -3047,110 +2732,11 @@ do
 		end
 	end
 
-	-- Display -----------------------------------------------------------
+	-- Output ---------------------------------------------------------------
 
-	local function hdot(x, y, r, level)
-		put(x, y, r[level], level)
-	end
-
-	local function hline(x0, y0, x1, y1, r, level, every)
-		local n = max(abs(x1 - x0), abs(y1 - y0), 1)
-		for i = 0, n, every or 1 do
-			put(x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n, r[level], level)
-		end
-	end
-
-	local function text(str, x, y, r, level)
-		for i = 1, #str do
-			local glyph = FONT[str:sub(i, i)]
-			for row = 1, 5 do
-				for k = 1, 3 do
-					if glyph[row]:sub(k, k) == "1" then
-						hdot(x + k - 1, y + row - 1, r, level)
-					end
-				end
-			end
-			x = x + 4
-		end
-	end
-
-	-- Unlit segments stay faintly visible, like on a real LCD.
-	local SEGMENTS = {
-		{ "a", 0, 0, 5, 0 },
-		{ "b", 5, 0, 5, 4 },
-		{ "c", 5, 4, 5, 8 },
-		{ "d", 0, 8, 5, 8 },
-		{ "e", 0, 4, 0, 8 },
-		{ "f", 0, 0, 0, 4 },
-		{ "g", 0, 4, 5, 4 },
-	}
-	local function digit(ch, x, y, lit, ghost)
-		local on = DIGITS[ch]
-		for _, sg in ipairs(SEGMENTS) do
-			if on:find(sg[1], 1, true) then
-				hline(x + sg[2], y + sg[3], x + sg[4], y + sg[5], lit, 6)
-			else
-				hline(x + sg[2], y + sg[3], x + sg[4], y + sg[5], ghost, 1, 2)
-			end
-		end
-	end
-
-	-- The display of a car stereo: the spectrum with peaks, the speed of
-	-- the camera, the tempo and a light for the drop.
-	local function draw_hud()
-		if hud_dots == 0 then
-			return
-		end
-		local top, bottom = h - hud_dots, h - 2
-		for x = 0, w - 1, 2 do
-			hdot(x, top, P.foam_plain, 1)
-		end
-		for i = 1, BANDS do
-			local x0 = 4 + (i - 1) * 5
-			local height = floor(s.level[i] * 8 + 0.5)
-			for j = 0, 7 do
-				for k = 0, 2 do
-					hdot(x0 + k, bottom - j, P.bar[j + 1], j < height and 5 or 1)
-				end
-			end
-			local peak = bottom - min(8, floor(s.peak[i] * 8 + 0.5))
-			for k = 0, 2 do
-				hdot(x0 + k, peak, P.sun, LIT)
-			end
-		end
-		local from = w - 4 - 14 - 27
-		if w >= 180 then
-			local lit = floor(s.speed / 80 * 16 + 0.5)
-			for k = 0, 15 do
-				for j = 0, 1 do
-					hdot(60 + k * 3 + j, bottom - 1, k < lit and P.speed[k + 1] or P.foam_plain, k < lit and 5 or 1)
-				end
-			end
-		end
-		if w < 100 then
-			return
-		end
-		local bpm = "   "
-		if s.beat > 0 and s.confidence >= 0.5 then
-			bpm = string.format("%3d", min(999, floor(60 / s.beat + 0.5)))
-		end
-		local x = from
-		for i = 1, 3 do
-			digit(bpm:sub(i, i), x, top + 2, P.lit, P.sun)
-			x = x + 9
-		end
-		text("BPM", x, top + 5, P.foam_plain, 3)
-		hdot(from - 4, top + 2, P.lit, s.clock - s.kick_at < 0.1 and LIT or 1)
-		if w >= 125 then
-			local period = s.beat > 0 and s.beat or 0.5
-			local blink = s.drop > 0.15 and (s.clock - s.drop_at) / period % 1 < 0.6
-			text("DROP", from - 24, top + 5, P.drop, blink and 6 or 1)
-		end
-	end
-
-	-- Turns the cells into lines of colored Braille. The cells are cleared
-	-- on the way for the next frame. The frame is joined in chunks because
-	-- gopher-lua runs out of registry on one concat of a full screen.
+	-- Turns the cells into lines of colored Braille and clears them for the
+	-- next frame. The frame is joined in chunks: gopher-lua runs out of
+	-- registry on one concat of a full screen.
 	local chunks = {}
 	local CHUNK = 1000
 
@@ -3213,7 +2799,7 @@ do
 		local foam = mix(C.foam, C.drop, 0.6 * drop)
 		local body = mix(C.dolphin, C.drop, 0.55 * drop)
 		P.foam, P.below, P.foam_plain = ramp(foam), ramp(mix(foam, C.sea, 0.4)), ramp(C.foam)
-		P.sun, P.hot, P.drop = ramp(C.sun), ramp(C.hot), ramp(C.drop)
+		P.sun, P.hot = ramp(C.sun), ramp(C.hot)
 		P.cloud = ramp(mix(C.horizon, C.sun, 0.4))
 		P.edge = ramp(mix(C.horizon, C.back, 0.5))
 		P.shore = ramp(mix(mix(C.horizon, C.sun, 0.55), C.drop, 0.5 * drop))
@@ -3225,27 +2811,19 @@ do
 		P.under = ramp(mix(body, C.sea, 0.3))
 		P.belly = ramp(mix(C.belly, C.drop, 0.55 * drop))
 		P.rim = ramp(mix(body, C.sun, 0.45))
-		P.lit = ramp(mix(C.sun, C.drop, drop))
-		P.eq, P.bar, P.speed = P.eq or {}, P.bar or {}, P.speed or {}
+		P.eq = P.eq or {}
 		for i = 1, BANDS do
 			P.eq[i] = ramp(mix(mix(C.sun, C.sun2, (i - 1) / (BANDS - 1)), C.drop, drop))
 		end
-		for j = 1, 8 do
-			P.bar[j] = ramp(mix(C.foam, C.sun, (j - 1) / 7))
-		end
-		for k = 1, 16 do
-			P.speed[k] = ramp(mix(C.foam, C.drop, (k - 1) / 15))
-		end
 	end
 
-	-- encode leaves the cells empty for the next frame. A draw that was
-	-- cut off didn't get there, so then they are cleared here.
+	-- encode clears the cells for the next frame. A draw that was cut off
+	-- didn't get there, so then fresh clears them here.
 	function draw(fresh)
 		if fresh then
 			clear()
 		end
 		base = base + 8
-		clip = h - hud_dots
 		kick = s.kick
 		off = view_top
 		-- A drop shakes it two dots sideways, every other frame the other way.
@@ -3259,7 +2837,7 @@ do
 		sun_y = HORIZON - sun_r * 0.5
 		palette()
 
-		-- Waves flatten a little next to a dolphin at the surface, so its
+		-- The waves flatten a little next to a dolphin at the surface, so its
 		-- outline doesn't drown in the line.
 		local near = {}
 		for _, d in ipairs(s.dolphins) do
@@ -3297,9 +2875,8 @@ do
 			end
 		end)
 
-		-- The dolphins claim their dots first, the one in front first, so
-		-- the scene and the ones behind stay out of them. The one in front
-		-- is the largest.
+		-- The dolphins claim their dots first, the large one in front first,
+		-- so the scene and the ones behind stay out of them.
 		local order = {}
 		for i, d in ipairs(s.dolphins) do
 			order[i] = d
@@ -3310,8 +2887,7 @@ do
 		span_top, span_foot = huge, -huge
 		for rank, d in ipairs(order) do
 			joints(d)
-			local n = outline(d)
-			claim(n, rank, d)
+			claim(outline(d), rank, d)
 		end
 		draw_ground()
 		draw_glow()
@@ -3321,27 +2897,23 @@ do
 			draw_dolphin(d, rank)
 		end
 		draw_parts()
-		clip = h
-		draw_hud()
 		return encode()
 	end
 end
 
 -- Plugin -----------------------------------------------------------------
 
-local FRAME = 0.05 -- assumed time between two frames when the clock is no help
-local MAX_GAP = 0.25 -- a longer wait than this is a break, not a slow frame
+local FRAME = 0.05 -- s between two frames, when the clock is no help
+local MAX_GAP = 0.25 -- a longer wait is a pause, not a slow frame
 local MAX_STEPS = 4
--- In a pause cliamp renders every 200 ms, later every 1.5 s. The pod slows
--- down to a stop in that time, at most this far per frame.
+-- A paused cliamp renders every 200 ms, later every 1.5 s.
 local PAUSE_GAP, PAUSE_STEPS = 0.25, 10
-local DRAW_GAP = 0.04 -- s between two draws
+local DRAW_GAP = 0.04 -- cliamp shows 20 frames a second
 
--- cliamp gives render 50 ms and keeps the old frame if it takes longer. Two
--- draws in a row slower than SLOW drop a level of detail; it leaves room
--- for a busy moment and for cliamp itself. A level comes back only after a
--- second of draws far below it, or the picture would flicker between two
--- levels.
+-- cliamp gives render 50 ms and keeps the old frame if it takes longer.
+-- Two draws in a row slower than SLOW drop a level of detail, leaving room
+-- for a busy moment and for cliamp. A level comes back only after a second
+-- of draws far below that, or the picture would flicker between two.
 local SLOW = 0.035
 local FAST, FAST_DRAWS = 0.4 * SLOW, 20
 local MAX_LOD = 4
@@ -3368,10 +2940,9 @@ function p:render(bands, frame, rows, cols)
 		return ""
 	end
 
-	local now = os.clock() -- wall time in cliamp's Lua VM
+	local now = os.clock() -- wall time in gopher-lua
 	shown_at = now
 	local state = cliamp.player.state()
-	-- The simulation needs to know how much the panel shows.
 	if rows ~= text_rows or cols ~= text_cols then
 		resize(rows, cols)
 		text, text_rows, text_cols = nil, rows, cols
@@ -3379,9 +2950,8 @@ function p:render(bands, frame, rows, cols)
 	if state == "stopped" then
 		s.playing, last_at = false, nil
 	elseif state == "paused" or frame ~= last_frame then
-		-- cliamp also renders between its ticks, on a key press for
-		-- example. The bands are only new when the frame number is. A pause
-		-- holds the frame number.
+		-- cliamp also renders between its ticks, on a key press for example.
+		-- The bands are only new with a new frame number, which a pause holds.
 		local dt = last_at and now - last_at or FRAME
 		local most = MAX_STEPS
 		if state == "paused" then
@@ -3412,11 +2982,11 @@ function p:render(bands, frame, rows, cols)
 	if theme_changed then
 		text, theme_changed = nil, false
 	end
-	-- cliamp shows 20 frames a second, so drawing more often is wasted.
 	if not text or dirty and now - drawn_at >= DRAW_GAP then
+		-- Still drawing: cliamp cut the last draw off.
 		local cut = drawing
 		if cut then
-			lod = min(MAX_LOD, lod + 1) -- cliamp cut the last draw off
+			lod = min(MAX_LOD, lod + 1)
 		end
 		drawing = true
 		text = draw(cut)

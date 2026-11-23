@@ -125,12 +125,12 @@ func TestConfig(t *testing.T) {
 		{"defaults", nil, 3, true},
 		{"comment after the value", map[string]string{"sky": "#102030  # dark", "pulse": "2 # double"}, 3, false},
 		{"junk", map[string]string{"sky": "abc", "sea": "#12", "deep": "-5", "hot": "", "back": "7", "delay_ms": "x",
-			"pulse": "loud", "pod": "many", "hud": "maybe", "theme_key": "%%"}, 3, true},
+			"pulse": "loud", "pod": "many", "theme_key": "%%"}, 3, true},
 		{"too big", map[string]string{"delay_ms": "99999999999", "pulse": "50"}, 3, false},
 		{"too small", map[string]string{"pulse": "0"}, 3, false},
 		{"escape codes", map[string]string{"sky": "#ffffff\x1b[2J", "sea": "7\x1b]0;x\x07", "theme": "7\x1b]0;x\x07"}, 3, false},
 		{"the old pod key is ignored", map[string]string{"pod": "1"}, 3, true},
-		{"display", map[string]string{"hud": "on"}, 3, false},
+		{"the old hud key is ignored", map[string]string{"hud": "on"}, 3, true},
 		{"no pulse", map[string]string{"pulse": "0"}, 3, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
