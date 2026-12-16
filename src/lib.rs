@@ -1,4 +1,6 @@
 //! Dolphin: a pod of dolphins at the water line, drawn with Braille dots.
+mod music;
+mod state;
 mod theme;
 
 use cliamp_plugin::{Frame, Reply, Value, plugin};
