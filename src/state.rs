@@ -3,6 +3,8 @@ pub const BANDS: usize = 10;
 // Simulation step in seconds, whatever the frame rate of cliamp.
 pub const TICK: f64 = 0.025;
 
+pub const FLUX_LEN: usize = 240; // ticks of onset history the tempo is read from (6 s)
+
 pub const NEVER: f64 = f64::NEG_INFINITY;
 
 // Smoothing factor of one tick, for a rate per second.
@@ -51,9 +53,27 @@ pub struct State {
     pub mute: f64, // s left in which hits are ignored
     pub has_prev: bool,
 
+    // Tempo: flux is a ring of onset strength per tick, newest at
+    // flux_head, kflux the same for the kicks alone. beat is the period in
+    // s, 0 for none yet, beat_at the time of one. rival is a period that may
+    // take over.
+    pub flux: [f64; FLUX_LEN],
+    pub flux_head: usize,
+    pub kflux: [f64; FLUX_LEN],
+    pub since_tempo: u32, // ticks
+    pub beat: f64,
+    pub beat_at: f64,
+    pub confidence: f64, // 0..1
+    pub rival: f64,
+    pub rival_count: u32,
+    pub slow_count: u32,
+    pub tempo_level: f64,
+
     // thump and snap jump on a kick and a snare and decay right away.
     pub thump: f64,
     pub snap: f64,
+    pub predicted_at: f64,
+    pub beat_phase: f64,
 
     pub kick_at: f64,
     pub snare_at: f64,
@@ -82,8 +102,21 @@ impl State {
             slow: 0.0,
             mute: 0.0,
             has_prev: false,
+            flux: [0.0; FLUX_LEN],
+            flux_head: FLUX_LEN - 1,
+            kflux: [0.0; FLUX_LEN],
+            since_tempo: 0,
+            beat: 0.0,
+            beat_at: 0.0,
+            confidence: 0.0,
+            rival: 0.0,
+            rival_count: 0,
+            slow_count: 0,
+            tempo_level: 0.0,
             thump: 0.0,
             snap: 0.0,
+            predicted_at: NEVER,
+            beat_phase: 0.0,
             kick_at: NEVER,
             snare_at: NEVER,
             hat_count: 0,
@@ -101,5 +134,9 @@ impl State {
                 Onset::new(6, 9, 1.8, 0.025, 6),
             ],
         }
+    }
+
+    pub fn locked(&self) -> bool {
+        self.beat > 0.0 && self.confidence >= 0.5
     }
 }

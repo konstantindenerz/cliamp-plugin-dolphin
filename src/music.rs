@@ -1,10 +1,17 @@
-use crate::state::{BANDS, NEVER, State, TICK, per_tick};
+use crate::state::{BANDS, FLUX_LEN, NEVER, State, TICK, per_tick};
 
+// The tempo is read every TEMPO_EVERY ticks. Hi-hats count half in the flux,
+// or the eighths pass for the beat.
+const TEMPO_EVERY: u32 = 20;
+const FLUX_WEIGHT: [f64; 3] = [1.0, 1.0, 0.5];
 // The drums, in the order of the onsets.
 const KICK: usize = 0;
 const SNARE: usize = 1;
 
 const MUTE: f64 = 0.3; // s without hits after a pause, while the bands rise again
+const LEAD: f64 = 0.05; // s a predicted beat comes early, as the bands lag the sound
+const SURE: f64 = 0.75; // confidence from which a predicted beat thumps in full
+const OFF_GRID: f64 = 0.35; // a kick off the beat thumps this much, once the beat is sure
 const HIT_TYPICAL: f64 = 0.6; // strength of a hit as strong as the recent ones
 const HAT_WAIT: u32 = 2; // ticks after a snare without hi-hats
 
@@ -28,6 +35,11 @@ const EASE_DOWN: f64 = 10.0;
 // still moving would jump.
 const HUSH: f64 = 1.0;
 
+// How far x is from the nearest whole number, -0.5..0.5.
+fn off_grid(x: f64) -> f64 {
+    x - (x + 0.5).floor()
+}
+
 impl State {
     // Tracks each band within its recent range. Returns the overall level.
     fn track_levels(&mut self, bands: &[f64; BANDS]) -> f64 {
@@ -49,6 +61,23 @@ impl State {
         self.thump = f64::max(self.thump, strength);
     }
 
+    // Thumps on the beats of the tempo, also where no kick was found.
+    fn predict_beat(&mut self) {
+        if !self.locked() {
+            return;
+        }
+        let period = self.beat;
+        let beats = (self.clock + LEAD - self.beat_at) / period;
+        let phase = beats - beats.floor();
+        // The phase also wraps when the tempo was just re-read, so it takes
+        // most of a beat since the last one.
+        if phase < self.beat_phase && self.clock - self.predicted_at > 0.6 * period {
+            self.predicted_at = self.clock;
+            self.thump(f64::min(1.0, self.confidence / SURE));
+        }
+        self.beat_phase = phase;
+    }
+
     // A drum was hit, `over` times as hard as it takes.
     fn on_hit(&mut self, part: usize, over: f64) {
         // Rated against the recent hits, or every kick looks hard.
@@ -63,6 +92,12 @@ impl State {
         match part {
             KICK => {
                 self.kick_at = self.clock;
+                if self.beat > 0.0 && self.confidence >= SURE {
+                    let beats = (self.clock - self.beat_at) / self.beat;
+                    if off_grid(beats).abs() > 0.2 {
+                        strength *= OFF_GRID;
+                    }
+                }
                 self.thump(strength);
             }
             SNARE => {
@@ -86,6 +121,7 @@ impl State {
     // Kick, snare and hi-hat are rises, not levels, so a loud bass line
     // doesn't hide the kicks.
     fn detect_hits(&mut self, bands: &[f64; BANDS]) {
+        let mut flux = 0.0;
         if self.has_prev {
             for part in 0..self.onsets.len() {
                 // A snare is noise from the mids up: highs right after it
@@ -96,6 +132,7 @@ impl State {
                 for i in o.from..=o.to {
                     rise += f64::max(0.0, bands[i] - self.prev[i]);
                 }
+                flux += rise * FLUX_WEIGHT[part];
                 o.over = rise / f64::max(o.mean + o.k * o.dev, o.floor);
                 o.mean = o.mean * 0.92 + rise * 0.08;
                 o.dev = o.dev * 0.92 + (rise - o.mean).abs() * 0.08;
@@ -109,6 +146,9 @@ impl State {
         }
         self.has_prev = true;
         self.prev = *bands;
+        self.flux_head = (self.flux_head + 1) % FLUX_LEN;
+        self.flux[self.flux_head] = flux;
+        self.kflux[self.flux_head] = f64::min(3.0, self.onsets[KICK].over);
     }
 
     // The bands at share `after` of the way through a frame of span s.
@@ -142,6 +182,12 @@ impl State {
         self.thump -= self.thump * per_tick(K_THUMP);
         self.snap -= self.snap * per_tick(K_SNAP);
         self.detect_hits(bands);
+        self.predict_beat();
+        self.since_tempo += 1;
+        if self.since_tempo >= TEMPO_EVERY {
+            self.since_tempo = 0;
+            self.estimate_tempo();
+        }
     }
 
     // Runs the ticks of one frame of playback. The last one gets the bands as
