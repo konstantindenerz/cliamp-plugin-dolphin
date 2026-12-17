@@ -69,6 +69,15 @@ pub struct State {
     pub rival_count: u32,
     pub slow_count: u32,
     pub tempo_level: f64,
+    // Twice as fast as read: half the beat repeats about as well as the
+    // beat. pace is how fast it feels, 1 at 124 BPM.
+    pub fast: bool,
+    pub half_fit: f64,
+
+    // Music with hardly any highs, like lo-fi, counts as calm.
+    pub avg_top: f64,
+    pub avg_all: f64,
+    pub calm: bool,
 
     // Drops: a short energy average against a long one. swell is how loud
     // this part of the track is, -1..1, low how long it has been quiet.
@@ -128,6 +137,11 @@ impl State {
             rival_count: 0,
             slow_count: 0,
             tempo_level: 0.0,
+            fast: false,
+            half_fit: 0.0,
+            avg_top: 0.0,
+            avg_all: 0.0,
+            calm: false,
             energy_fast: 0.0,
             energy_slow: 0.0,
             energy_mid: 0.0,
@@ -164,5 +178,14 @@ impl State {
 
     pub fn locked(&self) -> bool {
         self.beat > 0.0 && self.confidence >= 0.5
+    }
+
+    // The beat is read in one octave; fast music moves on half of it.
+    pub fn beat_len(&self) -> f64 {
+        if self.fast {
+            self.beat / 2.0
+        } else {
+            self.beat
+        }
     }
 }

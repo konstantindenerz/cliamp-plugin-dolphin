@@ -87,14 +87,17 @@ impl State {
         if !self.locked() {
             return;
         }
-        let period = self.beat;
+        let period = self.beat_len();
         let beats = (self.clock + LEAD - self.beat_at) / period;
         let phase = beats - beats.floor();
         // The phase also wraps when the tempo was just re-read, so it takes
         // most of a beat since the last one.
         if phase < self.beat_phase && self.clock - self.predicted_at > 0.6 * period {
             self.predicted_at = self.clock;
-            self.thump(f64::min(1.0, self.confidence / SURE));
+            // In fast music the beats in between thump a little less.
+            let on_read = !self.fast || (beats + 0.5).floor().rem_euclid(2.0) == 0.0;
+            let amp = if on_read { 1.0 } else { 0.85 };
+            self.thump(f64::min(1.0, self.confidence / SURE) * amp);
         }
         self.beat_phase = phase;
     }
@@ -114,7 +117,7 @@ impl State {
             KICK => {
                 self.kick_at = self.clock;
                 if self.beat > 0.0 && self.confidence >= SURE {
-                    let beats = (self.clock - self.beat_at) / self.beat;
+                    let beats = (self.clock - self.beat_at) / self.beat_len();
                     if off_grid(beats).abs() > 0.2 {
                         strength *= OFF_GRID;
                     }
@@ -269,6 +272,10 @@ impl State {
             sum += b;
         }
         self.detect_drop(sum / BANDS as f64);
+        self.update_calm(
+            (bands[BANDS - 3] + bands[BANDS - 2] + bands[BANDS - 1]) / 3.0,
+            sum / BANDS as f64,
+        );
     }
 
     // Runs the ticks of one frame of playback. The last one gets the bands as

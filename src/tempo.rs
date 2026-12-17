@@ -1,4 +1,5 @@
-use crate::state::{FLUX_LEN, State, TICK};
+use crate::music::{K_SLOW, SILENCE};
+use crate::state::{FLUX_LEN, State, TICK, per_tick};
 use std::f64::consts::SQRT_2;
 
 // The tempo is read as a period of LAG_MIN to LAG_MAX ticks (60 to 185 BPM).
@@ -6,8 +7,13 @@ const LAG_MIN: usize = 13;
 const LAG_MAX: usize = 40;
 const PRIOR_WIDTH: f64 = 1.0; // octaves
 // The bands can't tell a beat from half or double of it, so the period is
-// folded into FOLD to 2 * FOLD s (85 to 170 BPM).
+// folded into FOLD to 2 * FOLD s (85 to 170 BPM), 55 to 110 BPM for calm
+// music. Music is calm when the top bands hold less than MUFFLED of the
+// level, lively again above BRIGHT.
 const FOLD: f64 = 0.5 / SQRT_2;
+const FOLD_CALM: f64 = 0.55;
+const MUFFLED: f64 = 0.045;
+const BRIGHT: f64 = 0.06;
 const FOLD_SLACK: f64 = 1.08; // how far outside the octave the beat may get before it is refolded
 const SALIENT: f64 = 1.5; // best score against the mean, to count as a beat
 const SAME: f64 = 0.06; // periods this close are the same tempo
@@ -19,6 +25,11 @@ const SWAY: f64 = 1.05;
 const SWAY_WINS: u32 = 6;
 const HOLD: f64 = 0.35; // below this share of its usual score the tempo holds
 const CONF_STEP: f64 = 0.25;
+// Autocorrelation at half the beat against the beat from which the music
+// counts as twice as fast as read.
+const FAST_FIT: f64 = 0.16;
+const FAST_FIT_CALM: f64 = 0.6;
+const FIT_STEP: f64 = 0.15;
 const PHASES: usize = 16;
 
 const ACF_MAX: usize = 4 * LAG_MAX + 3; // refining at four beats looks 3 ticks further
@@ -36,6 +47,17 @@ fn prior(lag: f64) -> f64 {
 fn acf_at(acf: &[f64], lag: f64) -> f64 {
     let whole = lag as usize;
     acf[whole] + (acf[whole + 1] - acf[whole]) * (lag - whole as f64)
+}
+
+// The highest autocorrelation within a tick of lag.
+fn top_near(acf: &[f64], lag: f64) -> f64 {
+    let mut best = acf_at(acf, lag);
+    for l in [lag - 1.0, lag + 1.0] {
+        if l >= LAG_MIN as f64 && l + 1.0 <= ACF_MAX as f64 {
+            best = f64::max(best, acf_at(acf, l));
+        }
+    }
+    best
 }
 
 // Offset of the top of a peak from its middle sample, -0.5..0.5.
@@ -85,9 +107,13 @@ fn challenge(rival: &mut f64, count: &mut u32, period: f64, wins: u32) -> bool {
 }
 
 impl State {
-    // Moves a period into the octave.
+    fn least_period(&self) -> f64 {
+        if self.calm { FOLD_CALM } else { FOLD }
+    }
+
+    // Moves a period into the octave of the mood.
     fn fold_period(&self, mut period: f64) -> f64 {
-        let least = FOLD;
+        let least = self.least_period();
         if !period.is_finite() || period <= 0.0 {
             return least;
         }
@@ -98,6 +124,33 @@ impl State {
             period *= 2.0;
         }
         period
+    }
+
+    // Calm or lively, from the share of the top bands. A change refolds the
+    // beat.
+    pub(crate) fn update_calm(&mut self, top: f64, all: f64) {
+        if all < SILENCE {
+            return;
+        }
+        if self.avg_all == 0.0 {
+            self.avg_top = top;
+            self.avg_all = all;
+        }
+        self.avg_top += (top - self.avg_top) * per_tick(K_SLOW);
+        self.avg_all += (all - self.avg_all) * per_tick(K_SLOW);
+        let share = self.avg_top / self.avg_all;
+        let mut calm = self.calm;
+        if share < MUFFLED {
+            calm = true;
+        } else if share > BRIGHT {
+            calm = false;
+        }
+        if calm != self.calm {
+            self.calm = calm;
+            if self.beat > 0.0 {
+                self.beat = self.fold_period(self.beat);
+            }
+        }
     }
 
     // Reads the beat from the rises of all bands, not the kicks alone: a
@@ -173,7 +226,7 @@ impl State {
         // A period at the edge of the octave lands on the other side at the
         // next check, which would double the strokes. So the current beat
         // stays unless it left the octave for good.
-        let least = FOLD;
+        let least = self.least_period();
         if self.beat > 0.0
             && (self.beat < least / FOLD_SLACK || self.beat >= 2.0 * least * FOLD_SLACK)
         {
@@ -244,5 +297,22 @@ impl State {
         );
         let ago = (part as f64 + 0.5 + shift) / PHASES as f64 * ticks;
         self.beat_at = self.clock - ago * TICK;
+
+        // Twice as fast as read, where half the beat is still a beat?
+        // Averaged over a few seconds with some room either way, so it
+        // doesn't flip. A breakbeat at 174 only just shows it; lo-fi has
+        // swung hats that do too, so calm music needs much more.
+        let half = self.beat / 2.0 / TICK;
+        let mut fit = 0.0;
+        if half >= LAG_MIN as f64 {
+            fit = top_near(&acf, half) / f64::max(1e-9, top_near(&acf, 2.0 * half));
+        }
+        self.half_fit += (f64::min(fit, 2.0) - self.half_fit) * FIT_STEP;
+        let need = if self.calm { FAST_FIT_CALM } else { FAST_FIT };
+        if self.half_fit > need * 1.15 {
+            self.fast = true;
+        } else if self.half_fit < need * 0.85 {
+            self.fast = false;
+        }
     }
 }
