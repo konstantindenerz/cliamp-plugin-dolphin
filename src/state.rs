@@ -3,6 +3,7 @@ pub const BANDS: usize = 10;
 // Simulation step in seconds, whatever the frame rate of cliamp.
 pub const TICK: f64 = 0.025;
 
+pub const SILENCE_STOP: f64 = 0.5; // s of silence before the pod stops leaping
 pub const FLUX_LEN: usize = 240; // ticks of onset history the tempo is read from (6 s)
 
 pub const NEVER: f64 = f64::NEG_INFINITY;
@@ -69,6 +70,20 @@ pub struct State {
     pub slow_count: u32,
     pub tempo_level: f64,
 
+    // Drops: a short energy average against a long one. swell is how loud
+    // this part of the track is, -1..1, low how long it has been quiet.
+    pub energy_fast: f64,
+    pub energy_slow: f64,
+    pub energy_mid: f64,
+    pub energy_long: f64,
+    pub drop_at: f64,
+    pub drop: f64, // envelope, 0..1
+    pub swell: f64,
+    pub low: f64,
+    pub loud_part: bool,
+    pub heard: f64, // s of sound since the last silence
+    pub quiet: f64, // s of silence
+
     // thump and snap jump on a kick and a snare and decay right away.
     pub thump: f64,
     pub snap: f64,
@@ -113,6 +128,17 @@ impl State {
             rival_count: 0,
             slow_count: 0,
             tempo_level: 0.0,
+            energy_fast: 0.0,
+            energy_slow: 0.0,
+            energy_mid: 0.0,
+            energy_long: 0.0,
+            drop_at: NEVER,
+            drop: 0.0,
+            swell: 0.0,
+            low: 0.0,
+            loud_part: false,
+            heard: 0.0,
+            quiet: SILENCE_STOP,
             thump: 0.0,
             snap: 0.0,
             predicted_at: NEVER,

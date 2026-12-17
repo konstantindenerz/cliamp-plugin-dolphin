@@ -8,7 +8,24 @@ const FLUX_WEIGHT: [f64; 3] = [1.0, 1.0, 0.5];
 const KICK: usize = 0;
 const SNARE: usize = 1;
 
+// A drop: the short energy average jumps above the long one.
+const DROP_RATIO: f64 = 1.5;
+const DROP_FLOOR: f64 = 0.12;
+const DROP_GAP: f64 = 8.0; // s between drops
+const DROP_WARMUP: f64 = 4.0; // s of music before a drop counts
+const DROP_RISE: f64 = 0.15;
+const DROP_FADE: f64 = 2.0;
+const DROP_LIFE: f64 = 5.0;
+pub(crate) const SILENCE: f64 = 0.02;
 const MUTE: f64 = 0.3; // s without hits after a pause, while the bands rise again
+// A lift is a drop too: the music comes back to LIFT_BACK of its long
+// average after LIFT_BREAK s below LIFT_LOW of it, or a part is LIFT_LOUD
+// times as loud. A chorus after a verse, a drop after a break.
+const LIFT_BREAK: f64 = 1.5;
+const LIFT_LOW: f64 = 0.6;
+const LIFT_BACK: f64 = 0.8;
+const LIFT_LOUD: f64 = 1.25;
+
 const LEAD: f64 = 0.05; // s a predicted beat comes early, as the bands lag the sound
 const SURE: f64 = 0.75; // confidence from which a predicted beat thumps in full
 const OFF_GRID: f64 = 0.35; // a kick off the beat thumps this much, once the beat is sure
@@ -22,6 +39,10 @@ const BAND_SPAN: f64 = 0.12; // its least width
 const K_LOUD: f64 = 1.5;
 const K_LEVEL_UP: f64 = 12.0;
 const K_LEVEL_DOWN: f64 = 6.0;
+const K_FAST: f64 = 4.0;
+pub(crate) const K_SLOW: f64 = 0.15;
+const K_MID: f64 = 0.5;
+const K_LONG: f64 = 0.05;
 const K_THUMP: f64 = 8.0;
 const K_SNAP: f64 = 11.0;
 
@@ -151,6 +172,61 @@ impl State {
         self.kflux[self.flux_head] = f64::min(3.0, self.onsets[KICK].over);
     }
 
+    // Drops in the raw energy.
+    fn detect_drop(&mut self, energy: f64) {
+        if energy < SILENCE {
+            self.heard = 0.0;
+            self.quiet += TICK;
+        } else {
+            self.quiet = 0.0;
+            if self.heard == 0.0 {
+                // A track that starts out of silence is no drop.
+                self.energy_fast = energy;
+                self.energy_slow = energy;
+                self.energy_mid = energy;
+                self.energy_long = energy;
+                self.low = 0.0;
+                self.loud_part = false;
+            }
+            self.heard += TICK;
+        }
+        // During warm-up the long averages follow as fast as the short one.
+        let warm = self.heard < DROP_WARMUP;
+        let rate = |slow| per_tick(if warm { K_FAST } else { slow });
+        self.energy_fast += (energy - self.energy_fast) * per_tick(K_FAST);
+        self.energy_slow += (energy - self.energy_slow) * rate(K_SLOW);
+        self.energy_mid += (energy - self.energy_mid) * rate(K_MID);
+        self.energy_long += (energy - self.energy_long) * rate(K_LONG);
+        let long = f64::max(self.energy_long, SILENCE);
+        self.swell = ((self.energy_mid / long - 1.0) * 2.5).clamp(-1.0, 1.0);
+        // Only the start of a loud part counts.
+        let mut lift = !self.loud_part && self.energy_mid > LIFT_LOUD * long;
+        if lift {
+            self.loud_part = true;
+        } else if self.energy_mid < long {
+            self.loud_part = false;
+        }
+        if self.energy_fast < LIFT_LOW * long {
+            self.low += TICK;
+        } else if self.energy_fast > LIFT_BACK * long {
+            lift = lift || self.low >= LIFT_BREAK;
+            self.low = 0.0;
+        }
+        let jump = (self.energy_fast > DROP_RATIO * self.energy_slow || lift)
+            && self.energy_fast > DROP_FLOOR;
+        if jump && !warm && self.clock - self.drop_at > DROP_GAP {
+            self.drop_at = self.clock;
+        }
+        let age = self.clock - self.drop_at;
+        self.drop = if !(0.0..=DROP_LIFE).contains(&age) {
+            0.0
+        } else if age < DROP_RISE {
+            age / DROP_RISE
+        } else {
+            libm::exp(-(age - DROP_RISE) / DROP_FADE)
+        };
+    }
+
     // The bands at share `after` of the way through a frame of span s.
     fn between(&self, bands: &[f64; BANDS], after: f64, span: f64) -> [f64; BANDS] {
         let eased =
@@ -188,6 +264,11 @@ impl State {
             self.since_tempo = 0;
             self.estimate_tempo();
         }
+        let mut sum = 0.0;
+        for b in bands {
+            sum += b;
+        }
+        self.detect_drop(sum / BANDS as f64);
     }
 
     // Runs the ticks of one frame of playback. The last one gets the bands as
