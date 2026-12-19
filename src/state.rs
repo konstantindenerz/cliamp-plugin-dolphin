@@ -1,3 +1,6 @@
+use crate::body::Trail;
+use std::f64::consts::TAU;
+
 pub const BANDS: usize = 10;
 
 // Simulation step in seconds, whatever the frame rate of cliamp.
@@ -11,6 +14,110 @@ pub const NEVER: f64 = f64::NEG_INFINITY;
 // Smoothing factor of one tick, for a rate per second.
 pub fn per_tick(rate: f64) -> f64 {
     1.0 - libm::exp(-rate * TICK)
+}
+
+// Stable pseudo-random number in [0, 1) for item i. slot selects the stream.
+pub fn hash(i: f64, slot: f64) -> f64 {
+    let x = libm::sin(i * 12.9898 + slot * 78.233) * 43758.5453;
+    x - x.floor()
+}
+
+// The scene is laid out in units: SCENE_H from the top of the sky to the
+// floor of a tall panel, the water line at HORIZON.
+pub const SCENE_H: f64 = 136.0;
+pub const HORIZON: f64 = 54.0;
+
+pub const LEN: f64 = 54.0; // length of a dolphin of size 1
+
+// The pod swims through the water at V_VIS units/s, whatever the camera
+// does. That sets which way they point: one that falls back on the panel
+// still swims forward.
+pub const V_VIS: f64 = 28.0;
+
+// From left to right. The large one in front swims deep, the small ones
+// close under the surface.
+pub const POD: usize = 3;
+pub const SIZES: [f64; POD] = [1.1, 1.8, 0.68];
+
+// The part of the scene the panel shows, in units: x from 0 to width, y
+// from top to floor.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct View {
+    pub unit: f64, // dots per unit
+    pub width: f64,
+    pub top: f64,
+    pub floor: f64,
+}
+
+impl View {
+    pub const START: View = View {
+        unit: 1.0,
+        width: 220.0,
+        top: 0.0,
+        floor: SCENE_H,
+    };
+
+    // A tall panel shows the whole scene, a flat one zooms in on the water
+    // line. The dolphins stay at least 26 dots long, and the pod fits.
+    pub fn new(rows: usize, cols: usize) -> View {
+        let (w, h) = ((2 * cols) as f64, (4 * rows) as f64);
+        let tall = ((rows as f64 - 8.0) / 24.0).clamp(0.0, 1.0);
+        let pod = SIZES.iter().sum::<f64>() * LEN;
+        let unit = f64::max(h / (64.0 + (SCENE_H - 64.0) * tall), 26.0 / LEN);
+        let unit = f64::max(0.05, f64::min(unit, w / pod));
+        let height = h / unit;
+        let top = HORIZON - (0.35 + (HORIZON / SCENE_H - 0.35) * tall) * height;
+        View {
+            unit,
+            width: w / unit,
+            top,
+            floor: top + height,
+        }
+    }
+
+    // Where the head of dolphin i swims. They overlap a bit, and the pod
+    // stays together on a wide panel.
+    pub fn slot(&self, i: usize) -> f64 {
+        let gap = |k: usize| 0.42 * LEN * (SIZES[k] + SIZES[k + 1]);
+        let before: f64 = (0..i).map(gap).sum();
+        let all: f64 = (0..POD - 1).map(gap).sum();
+        let scale = f64::min(1.0, self.width * 0.62 / all);
+        self.width * 0.47 + (before - all / 2.0) * scale + LEN * SIZES[i] / 2.0
+    }
+}
+
+pub struct Dolphin {
+    pub i: usize,
+    pub size: f64,
+    pub x: f64, // the head on the panel, in units
+    pub y: f64,
+    pub tail: f64, // of the stroke of the flukes
+    pub amp: f64,  // of the stroke, in rad at the tail
+    pub trail: Trail,
+}
+
+impl Dolphin {
+    fn new(i: usize, view: &View) -> Dolphin {
+        let size = SIZES[i];
+        let n = (i + 1) as f64;
+        let x = view.slot(i);
+        let lane = 8.0 + (size - 0.5) * 28.0 + hash(n, 4.0) * 3.0;
+        let y = HORIZON + lane;
+        Dolphin {
+            i,
+            size,
+            x,
+            y,
+            tail: hash(n, 3.0) * TAU,
+            amp: 0.22,
+            trail: Trail::straight(x, y),
+        }
+    }
+
+    // Its length in units.
+    pub fn len(&self) -> f64 {
+        LEN * self.size
+    }
 }
 
 // Kick, snare, hi-hat. A hit is a rise over bands from..=to that tops

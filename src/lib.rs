@@ -1,4 +1,5 @@
 //! Dolphin: a pod of dolphins at the water line, drawn with Braille dots.
+mod body;
 mod music;
 mod state;
 mod tempo;
