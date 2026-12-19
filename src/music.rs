@@ -276,6 +276,7 @@ impl State {
             (bands[BANDS - 3] + bands[BANDS - 2] + bands[BANDS - 1]) / 3.0,
             sum / BANDS as f64,
         );
+        self.world(true);
     }
 
     // Runs the ticks of one frame of playback. The last one gets the bands as
@@ -317,6 +318,7 @@ impl State {
         self.time += TICK;
         self.thump -= self.thump * per_tick(K_THUMP);
         self.snap -= self.snap * per_tick(K_SNAP);
+        self.world(false);
         true
     }
 }

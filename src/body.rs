@@ -29,6 +29,13 @@ impl Trail {
         self.at[self.head] = [x, y];
     }
 
+    pub fn shift(&mut self, dx: f64, dy: f64) {
+        for [x, y] in &mut self.at {
+            *x += dx;
+            *y += dy;
+        }
+    }
+
     // Walks back from the head and puts a point every step units into out,
     // the head first. Returns how many there are.
     fn walk(&self, step: f64, out: &mut [Point]) -> usize {

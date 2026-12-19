@@ -16,6 +16,11 @@ pub fn per_tick(rate: f64) -> f64 {
     1.0 - libm::exp(-rate * TICK)
 }
 
+// The same for a time constant in s.
+pub fn ease(tau: f64) -> f64 {
+    1.0 - libm::exp(-TICK / tau)
+}
+
 // Stable pseudo-random number in [0, 1) for item i. slot selects the stream.
 pub fn hash(i: f64, slot: f64) -> f64 {
     let x = libm::sin(i * 12.9898 + slot * 78.233) * 43758.5453;
@@ -91,8 +96,13 @@ pub struct Dolphin {
     pub size: f64,
     pub x: f64, // the head on the panel, in units
     pub y: f64,
-    pub tail: f64, // of the stroke of the flukes
-    pub amp: f64,  // of the stroke, in rad at the tail
+    pub vx: f64, // on the panel; the water passes at vis_v on top of that
+    pub vy: f64,
+    pub heading: f64, // 0 is facing right
+    pub lane: f64,    // its depth
+    pub phase: f64,   // of the slow up and down
+    pub tail: f64,    // of the stroke of the flukes
+    pub amp: f64,     // of the stroke, in rad at the tail
     pub trail: Trail,
 }
 
@@ -108,6 +118,11 @@ impl Dolphin {
             size,
             x,
             y,
+            vx: 0.0,
+            vy: 0.0,
+            heading: 0.0,
+            lane,
+            phase: hash(n, 2.0) * TAU,
             tail: hash(n, 3.0) * TAU,
             amp: 0.22,
             trail: Trail::straight(x, y),
@@ -152,6 +167,8 @@ impl Onset {
 }
 
 pub struct State {
+    pub view: View,
+
     pub clock: f64, // s of playback
     pub time: f64,  // s of animation; runs on for a moment in a pause
     pub loud: f64,  // overall level, smoothed, 0..1
@@ -180,6 +197,7 @@ pub struct State {
     // beat. pace is how fast it feels, 1 at 124 BPM.
     pub fast: bool,
     pub half_fit: f64,
+    pub pace: f64,
 
     // Music with hardly any highs, like lo-fi, counts as calm.
     pub avg_top: f64,
@@ -206,6 +224,8 @@ pub struct State {
     pub predicted_at: f64,
     pub beat_phase: f64,
 
+    pub kick: f64, // the beat as the picture shows it, 0..1.5
+
     pub kick_at: f64,
     pub snare_at: f64,
     pub hat_count: u32,
@@ -220,11 +240,23 @@ pub struct State {
     pub typical: [f64; 3], // usual hit strength per drum
     pub last_bands: [f64; BANDS],
     pub onsets: [Onset; 3],
+
+    // cam is the world x of the left edge of the panel, vis how far the
+    // water has passed the pod.
+    pub cam: f64,
+    pub cam_v: f64,
+    pub vis: f64,
+    pub vis_v: f64,
+    pub flow: f64, // time of the waves
+    pub brk: f64,  // 0..1, how deep into a break
+
+    pub pod: Vec<Dolphin>,
 }
 
 impl State {
-    pub fn new() -> State {
+    pub fn new(view: View) -> State {
         State {
+            view,
             clock: 0.0,
             time: 0.0,
             loud: 0.0,
@@ -246,6 +278,7 @@ impl State {
             tempo_level: 0.0,
             fast: false,
             half_fit: 0.0,
+            pace: 1.0,
             avg_top: 0.0,
             avg_all: 0.0,
             calm: false,
@@ -264,6 +297,7 @@ impl State {
             snap: 0.0,
             predicted_at: NEVER,
             beat_phase: 0.0,
+            kick: 0.0,
             kick_at: NEVER,
             snare_at: NEVER,
             hat_count: 0,
@@ -280,6 +314,13 @@ impl State {
                 Onset::new(3, 5, 2.0, 0.04, 8),
                 Onset::new(6, 9, 1.8, 0.025, 6),
             ],
+            cam: 0.0,
+            cam_v: 20.0,
+            vis: 0.0,
+            vis_v: V_VIS,
+            flow: 0.0,
+            brk: 0.0,
+            pod: (0..POD).map(|i| Dolphin::new(i, &view)).collect(),
         }
     }
 

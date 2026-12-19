@@ -2,6 +2,7 @@
 mod body;
 mod music;
 mod state;
+mod swim;
 mod tempo;
 mod theme;
 
