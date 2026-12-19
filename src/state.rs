@@ -48,6 +48,7 @@ pub const V_VIS: f64 = 28.0;
 // close under the surface.
 pub const POD: usize = 3;
 pub const SIZES: [f64; POD] = [1.1, 1.8, 0.68];
+pub const LARGE: f64 = 1.4; // from this size on a dolphin counts as large
 
 // The part of the scene the panel shows, in units: x from 0 to width, y
 // from top to floor.

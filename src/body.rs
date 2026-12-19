@@ -67,6 +67,7 @@ impl Trail {
 pub struct Spine {
     pub at: [Point; NODES],
     pub ang: [f64; NODES],
+    len: f64,
 }
 
 impl Spine {
@@ -128,6 +129,26 @@ impl Spine {
             ];
         }
         ang[0] = ang[1];
-        Spine { at, ang }
+        Spine {
+            at,
+            ang,
+            len: d.len(),
+        }
+    }
+
+    // A point at share v along the body, off lengths from the spine towards
+    // the back and behind lengths towards the tail.
+    pub fn point(&self, v: f64, off: f64, behind: f64) -> Point {
+        let f = v * (NODES - 1) as f64;
+        let k = usize::min(NODES - 2, f as usize);
+        let t = f - k as f64;
+        let (p, q) = (self.at[k], self.at[k + 1]);
+        let a = self.ang[k + 1];
+        let (c, s) = (libm::cos(a), libm::sin(a));
+        let (off, behind) = (off * self.len, behind * self.len);
+        [
+            p[0] + (q[0] - p[0]) * t + s * off - c * behind,
+            p[1] + (q[1] - p[1]) * t - c * off - s * behind,
+        ]
     }
 }

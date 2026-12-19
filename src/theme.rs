@@ -1,3 +1,5 @@
+pub const RESET: &str = "\x1b[0m";
+
 // Red, green and blue from 0 to 255. A mix of two colors lies between them.
 pub type Rgb = [f64; 3];
 
