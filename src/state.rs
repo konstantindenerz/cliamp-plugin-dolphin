@@ -34,6 +34,11 @@ pub const HORIZON: f64 = 54.0;
 
 pub const LEN: f64 = 54.0; // length of a dolphin of size 1
 
+// The floor of the sea is a grid: how deep it goes and the lines across it.
+pub const GRID_FAR: f64 = 7.0;
+pub const GRID_LINES: usize = 9;
+pub const GRID_STEP: f64 = (GRID_FAR - 1.0) / GRID_LINES as f64;
+
 // The pod swims through the water at V_VIS units/s, whatever the camera
 // does. That sets which way they point: one that falls back on the panel
 // still swims forward.
@@ -224,7 +229,18 @@ pub struct State {
     pub predicted_at: f64,
     pub beat_phase: f64,
 
-    pub kick: f64, // the beat as the picture shows it, 0..1.5
+    // Every beat owes the camera and the floor a step, paid off quickly, so
+    // they move in a push per beat.
+    pub pulse_at: f64,
+    pub pulse_amp: f64,
+    pub pulse_p: f64, // s to the next one
+    pub pending: bool,
+    pub kick: f64,  // the beat as the picture shows it, 0..1.5
+    pub drive: f64, // how hard the music drives the scene, 0.15 for lo-fi to 1
+    pub lock: f64,  // how sure the beats are
+    pub cam_owed: f64,
+    pub grid_owed: f64,
+    pub speed: f64, // of the camera right now
 
     pub kick_at: f64,
     pub snare_at: f64,
@@ -242,11 +258,12 @@ pub struct State {
     pub onsets: [Onset; 3],
 
     // cam is the world x of the left edge of the panel, vis how far the
-    // water has passed the pod.
+    // water has passed the pod, grid how far the floor has come closer.
     pub cam: f64,
     pub cam_v: f64,
     pub vis: f64,
     pub vis_v: f64,
+    pub grid: f64,
     pub flow: f64, // time of the waves
     pub brk: f64,  // 0..1, how deep into a break
 
@@ -297,7 +314,16 @@ impl State {
             snap: 0.0,
             predicted_at: NEVER,
             beat_phase: 0.0,
+            pulse_at: NEVER,
+            pulse_amp: 0.0,
+            pulse_p: 0.5,
+            pending: false,
             kick: 0.0,
+            drive: 0.5,
+            lock: 0.0,
+            cam_owed: 0.0,
+            grid_owed: 0.0,
+            speed: 20.0,
             kick_at: NEVER,
             snare_at: NEVER,
             hat_count: 0,
@@ -318,6 +344,7 @@ impl State {
             cam_v: 20.0,
             vis: 0.0,
             vis_v: V_VIS,
+            grid: 0.0,
             flow: 0.0,
             brk: 0.0,
             pod: (0..POD).map(|i| Dolphin::new(i, &view)).collect(),

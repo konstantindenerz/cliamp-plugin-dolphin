@@ -1,4 +1,4 @@
-use crate::state::{BANDS, FLUX_LEN, NEVER, State, TICK, per_tick};
+use crate::state::{BANDS, FLUX_LEN, NEVER, SILENCE_STOP, State, TICK, per_tick};
 
 // The tempo is read every TEMPO_EVERY ticks. Hi-hats count half in the flux,
 // or the eighths pass for the beat.
@@ -82,6 +82,16 @@ impl State {
         self.thump = f64::max(self.thump, strength);
     }
 
+    // A beat the scene moves on, period s before the next.
+    fn pulse(&mut self, amp: f64, period: f64) {
+        if self.quiet < SILENCE_STOP {
+            self.pulse_at = self.clock;
+            self.pulse_amp = amp;
+            self.pulse_p = period;
+            self.pending = true;
+        }
+    }
+
     // Thumps on the beats of the tempo, also where no kick was found.
     fn predict_beat(&mut self) {
         if !self.locked() {
@@ -98,6 +108,7 @@ impl State {
             let on_read = !self.fast || (beats + 0.5).floor().rem_euclid(2.0) == 0.0;
             let amp = if on_read { 1.0 } else { 0.85 };
             self.thump(f64::min(1.0, self.confidence / SURE) * amp);
+            self.pulse(amp, period);
         }
         self.beat_phase = phase;
     }
@@ -115,6 +126,12 @@ impl State {
         }
         match part {
             KICK => {
+                // While the tempo is unsure the scene moves on the kicks.
+                let gap = self.clock - self.kick_at;
+                if self.confidence < 0.5 && self.clock - self.pulse_at > 0.25 {
+                    let period = if gap < 1.0 { gap.clamp(0.3, 0.9) } else { 0.5 };
+                    self.pulse(0.6 + 0.4 * strength, period);
+                }
                 self.kick_at = self.clock;
                 if self.beat > 0.0 && self.confidence >= SURE {
                     let beats = (self.clock - self.beat_at) / self.beat_len();
@@ -318,6 +335,7 @@ impl State {
         self.time += TICK;
         self.thump -= self.thump * per_tick(K_THUMP);
         self.snap -= self.snap * per_tick(K_SNAP);
+        self.pulse_amp -= self.pulse_amp * per_tick(K_THUMP);
         self.world(false);
         true
     }

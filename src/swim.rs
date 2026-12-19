@@ -1,6 +1,6 @@
 use crate::body::Trail;
 use crate::state::{
-    BANDS, Dolphin, HORIZON, LEN, SILENCE_STOP, State, TICK, V_VIS, View, ease, per_tick,
+    BANDS, Dolphin, GRID_STEP, HORIZON, LEN, SILENCE_STOP, State, TICK, V_VIS, View, ease, per_tick,
 };
 use std::f64::consts::{PI, TAU};
 
@@ -114,18 +114,54 @@ impl State {
         d.trail.push(d.x + self.vis, d.y);
     }
 
-    // Moves the camera.
+    // How much of the motion comes as a push per beat: all on a sure beat,
+    // some on kicks alone, none in silence.
+    fn sureness(&self, active: bool) -> f64 {
+        if !active || self.quiet >= SILENCE_STOP {
+            0.0
+        } else if self.locked() {
+            1.0
+        } else if self.clock - self.pulse_at < 1.5 {
+            0.6
+        } else {
+            0.0
+        }
+    }
+
+    // Moves the camera and the floor.
     fn travel(&mut self, active: bool) {
+        let (pace, per) = (self.pace, self.pulse_p);
+        self.lock += (self.sureness(active) - self.lock) * per_tick(2.0);
+        let share = (1.0 - 0.7 * self.brk) * self.lock * self.drive;
+
         let mut target = CRUISE * 0.2;
         if active && self.quiet < SILENCE_STOP {
-            target = CRUISE
-                * libm::pow(self.pace, 1.7)
-                * (1.0 - 0.65 * self.brk)
-                * (1.0 + 1.6 * self.drop);
+            target =
+                CRUISE * libm::pow(pace, 1.7) * (1.0 - 0.65 * self.brk) * (1.0 + 1.6 * self.drop);
         }
         self.cam_v += (target - self.cam_v) * per_tick(3.0);
-        self.cam += self.cam_v * TICK;
-        self.vis_v = V_VIS * self.pace;
+        // The floor comes one line closer on every beat.
+        let mut floor_v = 0.3 * pace * pace;
+        if self.locked() {
+            floor_v = GRID_STEP / self.beat_len() * if self.calm { 0.5 } else { 1.0 };
+        }
+        floor_v *= 1.0 - 0.6 * self.brk;
+        let cam_push = 0.3 * share;
+        let grid_push = 0.75 * share;
+        if self.pending {
+            self.pending = false;
+            self.cam_owed += cam_push * self.cam_v * per;
+            self.grid_owed += grid_push * floor_v * per;
+        }
+        let cam_paid = self.cam_owed * ease((0.25 * per).clamp(0.06, 0.12));
+        let grid_paid = self.grid_owed * ease((0.18 * per).clamp(0.045, 0.09));
+        self.cam_owed -= cam_paid;
+        self.grid_owed -= grid_paid;
+        let moved = (1.0 - cam_push) * self.cam_v * TICK + cam_paid;
+        self.cam += moved;
+        self.speed = moved / TICK;
+        self.grid += TICK * ((1.0 - grid_push) * floor_v + 1.4 * self.drop) + grid_paid;
+        self.vis_v = V_VIS * pace;
         self.vis += self.vis_v * TICK;
     }
 
@@ -146,7 +182,12 @@ impl State {
             self.brk -= self.brk * per_tick(6.0);
         }
         self.flow += TICK * (self.pace + 0.6 * self.drop - 0.4 * self.brk);
-        self.kick = f64::min(1.5, self.thump);
+        // The clock stands in a pause, so rest fades pulse_amp instead.
+        let since = f64::max(0.0, self.clock - self.pulse_at);
+        let env = self.pulse_amp * libm::exp(-since / (0.3 * self.pulse_p).clamp(0.07, 0.13));
+        self.drive = ((self.pace - 0.6) / 0.6).clamp(0.15, 1.0);
+        let kick = f64::max(self.thump, env) * (0.55 + 0.45 * self.drive);
+        self.kick = f64::min(1.5, kick);
         self.travel(active);
 
         let mut pod = std::mem::take(&mut self.pod);
