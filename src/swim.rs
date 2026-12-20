@@ -1,7 +1,7 @@
 use crate::body::Trail;
 use crate::state::{
-    BANDS, Cue, Dolphin, GRID_STEP, HORIZON, LARGE, LEN, Leap, Mode, POD, SILENCE_STOP, State,
-    TICK, V_VIS, View, ease, per_tick,
+    ACROBAT, BANDS, Cue, Dolphin, GRID_STEP, HORIZON, LARGE, LEN, Leap, Mode, POD, SILENCE_STOP,
+    State, TICK, V_VIS, View, ease, per_tick,
 };
 use std::f64::consts::{PI, TAU};
 
@@ -16,25 +16,32 @@ impl Leap {
         match self {
             Leap::Hop => (7.0, 40.0),
             Leap::Jump => (20.0, 55.0),
+            Leap::Soar => (32.0, 65.0),
         }
     }
 }
 
 impl Dolphin {
     // Lines up a leap that breaks the surface at breach_at.
-    fn leap(&mut self, leap: Leap, breach_at: f64) {
+    fn leap(&mut self, leap: Leap, breach_at: f64, flip: bool) -> bool {
         if !matches!(self.mode, Mode::Swim | Mode::Prep) {
-            return;
+            return false;
         }
         self.mode = Mode::Prep;
         self.leap = leap;
         self.breach_at = breach_at;
+        self.flip = flip;
+        true
     }
 
-    // Height and top speed of its leap. It stays on the panel.
-    fn measure(&self, leap: Leap, view: &View) -> (f64, f64) {
+    // Height and top speed of its leap. It stays on the panel, also with the
+    // loop of a somersault.
+    fn measure(&self, leap: Leap, flip: bool, view: &View) -> (f64, f64) {
         let (height, speed) = leap.reach();
-        let room = 0.8 * (HORIZON - view.top);
+        let mut room = 0.8 * (HORIZON - view.top);
+        if flip {
+            room = f64::max(0.4 * room, room - 0.64 * self.len());
+        }
         (f64::min(height * self.size, room), speed * self.size)
     }
 
@@ -83,7 +90,7 @@ impl State {
             let i = (self.next + k) % POD;
             let d = &mut self.pod[i];
             if d.mode == Mode::Swim {
-                d.leap(leap, breach_at);
+                d.leap(leap, breach_at, false);
                 self.next = (i + 1) % POD;
                 return;
             }
@@ -103,6 +110,24 @@ impl State {
             self.leap_next(Leap::Hop, breach_at);
         } else if self.strokes % 4 == 2 {
             self.leap_next(Leap::Jump, breach_at);
+        }
+    }
+
+    // On a drop all of them leap, an eighth of a beat apart, and one turns a
+    // somersault; the big one is too long for a loop. One in the air already
+    // goes again once it is back in the water.
+    fn leap_all(&mut self) {
+        let beat = self.period();
+        for i in 0..POD {
+            let flip = i == ACROBAT;
+            let d = &self.pod[i];
+            let (_, v0, _) = self.plan(d.measure(Leap::Soar, flip, &self.view));
+            let wait = beat * f64::max(1.0, (d.run_up(v0) / beat).ceil());
+            let at = self.time + wait + i as f64 * beat / 8.0;
+            let d = &mut self.pod[i];
+            if !d.leap(Leap::Soar, at, flip) {
+                d.encore = Some(flip);
+            }
         }
     }
 
@@ -130,6 +155,9 @@ impl State {
     fn landed(&self, d: &mut Dolphin, home: f64) {
         d.mode = Mode::Swim;
         d.bias = (d.x - home).clamp(-40.0, 40.0);
+        if let Some(flip) = d.encore.take() {
+            d.leap(Leap::Soar, self.time + 2.0 * self.period(), flip);
+        }
     }
 
     // Its speed on the panel, towards its place.
@@ -162,7 +190,7 @@ impl State {
         d.vy += ((target - d.y) * 6.0 - d.vy * 3.5) * TICK;
         d.y += d.vy * TICK;
         if d.mode == Mode::Prep {
-            let (air, v0, g) = self.plan(d.measure(d.leap, &self.view));
+            let (air, v0, g) = self.plan(d.measure(d.leap, d.flip, &self.view));
             let need = d.run_up(v0);
             if self.time >= d.breach_at - need {
                 d.mode = Mode::Rise;
@@ -209,6 +237,7 @@ impl State {
         if d.vy <= 0.0 || d.y <= self.surface_y(d.x + self.cam) + 2.0 {
             return;
         }
+        d.flip = false;
         if d.size < LARGE {
             self.landed(d, home);
             return;
@@ -270,6 +299,24 @@ impl State {
         d.ahead += d.ahead_v * TICK;
     }
 
+    // Where the head is in the water. In a somersault it loops around a
+    // point above the path in the middle of the leap, and the body follows.
+    fn head(&self, d: &Dolphin) -> [f64; 2] {
+        let (x, y) = (d.x + self.vis + d.ahead, d.y);
+        if !d.flip || d.mode != Mode::Air {
+            return [x, y];
+        }
+        let u = (((self.time - d.air_at) / d.air_t - 0.2) / 0.6).clamp(0.0, 1.0);
+        let phi = TAU * u * u * (3.0 - 2.0 * u);
+        let r = 0.32 * d.len();
+        let (ux, uy) = (libm::sin(d.heading), -libm::cos(d.heading));
+        let (c, s) = (libm::cos(phi), libm::sin(phi));
+        [
+            x + ux * r - r * (ux * c + uy * s),
+            y + uy * r - r * (uy * c - ux * s),
+        ]
+    }
+
     // active is false in a pause.
     fn move_dolphin(&mut self, pod: &mut [Dolphin], i: usize, active: bool) {
         let n = (i + 1) as f64;
@@ -315,7 +362,8 @@ impl State {
 
         self.run_ahead(d);
         d.heading = libm::atan2(d.vy, self.vis_v + d.ahead_v + d.vx);
-        d.trail.push(d.x + self.vis + d.ahead, d.y);
+        let [x, y] = self.head(d);
+        d.trail.push(x, y);
     }
 
     // How much of the motion comes as a push per beat: all on a sure beat,
@@ -375,6 +423,7 @@ impl State {
         for cue in std::mem::take(&mut self.cues) {
             match cue {
                 Cue::Stroke(strength) => self.stroke(strength),
+                Cue::Drop => self.leap_all(),
             }
         }
         // Everything that passes by goes with how fast the music feels,

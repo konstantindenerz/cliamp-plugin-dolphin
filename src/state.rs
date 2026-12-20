@@ -49,6 +49,7 @@ pub const V_VIS: f64 = 28.0;
 pub const POD: usize = 3;
 pub const SIZES: [f64; POD] = [1.1, 1.8, 0.68];
 pub const LARGE: f64 = 1.4; // from this size on a dolphin counts as large
+pub const ACROBAT: usize = 0; // the one that turns somersaults
 
 // The part of the scene the panel shows, in units: x from 0 to width, y
 // from top to floor.
@@ -110,6 +111,7 @@ pub enum Mode {
 pub enum Leap {
     Hop,
     Jump,
+    Soar,
 }
 
 pub struct Dolphin {
@@ -133,6 +135,7 @@ pub struct Dolphin {
     // The leap it is in.
     pub leap: Leap,
     pub breach_at: f64, // when it should break the surface
+    pub flip: bool,     // with a somersault
     pub rise_at: f64,
     pub rise_t: f64,
     pub y0: f64, // where it began to rise
@@ -144,8 +147,9 @@ pub struct Dolphin {
     pub dive_at: f64,
     pub dive_v: f64,
     pub dive_v0: f64,
-    pub dive_a: f64, // angle of the dive
-    pub dive_r: f64, // radius of the curve back to level
+    pub dive_a: f64,          // angle of the dive
+    pub dive_r: f64,          // radius of the curve back to level
+    pub encore: Option<bool>, // it leaps again after this, true for a flip
 }
 
 impl Dolphin {
@@ -174,6 +178,7 @@ impl Dolphin {
             trail: Trail::straight(x, y),
             leap: Leap::Hop,
             breach_at: 0.0,
+            flip: false,
             rise_at: 0.0,
             rise_t: 0.0,
             y0: 0.0,
@@ -187,6 +192,7 @@ impl Dolphin {
             dive_v0: 0.0,
             dive_a: 0.0,
             dive_r: 0.0,
+            encore: None,
         }
     }
 
@@ -231,6 +237,7 @@ impl Onset {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Cue {
     Stroke(f64), // beat the flukes, this hard
+    Drop,
 }
 
 pub struct State {
@@ -283,6 +290,7 @@ pub struct State {
     pub swell: f64,
     pub low: f64,
     pub loud_part: bool,
+    pub burst: u32, // strokes left of the drop
     pub heard: f64, // s of sound since the last silence
     pub quiet: f64, // s of silence
 
@@ -376,6 +384,7 @@ impl State {
             swell: 0.0,
             low: 0.0,
             loud_part: false,
+            burst: 0,
             heard: 0.0,
             quiet: SILENCE_STOP,
             thump: 0.0,

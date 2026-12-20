@@ -113,14 +113,17 @@ impl Spine {
         // At the top of a high leap the path turns tighter than a body
         // bends, and the head would fold over. So the turn of each part
         // against the middle is scaled down to at most BEND either way, and
-        // it tips over about its middle like a leaping dolphin.
-        let mid = ang[MID];
-        let most = ang[1..]
-            .iter()
-            .fold(0.0, |most, a| f64::max(most, (a - mid).abs()));
-        if most > BEND {
-            for a in &mut ang[1..] {
-                *a = mid + (*a - mid) * BEND / most;
+        // it tips over about its middle like a leaping dolphin. A somersault
+        // keeps the curl.
+        if !d.flip {
+            let mid = ang[MID];
+            let most = ang[1..]
+                .iter()
+                .fold(0.0, |most, a| f64::max(most, (a - mid).abs()));
+            if most > BEND {
+                for a in &mut ang[1..] {
+                    *a = mid + (*a - mid) * BEND / most;
+                }
             }
         }
         // The stroke of the flukes turns the joints a little, so the body

@@ -15,6 +15,8 @@ const KICK_GAP: f64 = 0.9; // s between strokes on kicks, while there is no temp
 const LEAST_GAP: f64 = 0.33; // s between strokes on the beat, when it was just re-read
 const IDLE_GAP: f64 = 1.7; // strokes to music without a beat
 const IDLE_STRENGTH: f64 = 0.55;
+const BURST: u32 = 2; // extra strokes of a drop
+const BURST_GAP: f64 = 0.42;
 
 // A drop: the short energy average jumps above the long one.
 const DROP_RATIO: f64 = 1.5;
@@ -136,10 +138,14 @@ impl State {
         self.beat_phase = phase;
     }
 
-    // Slow strokes to music without drums.
+    // Strokes without a beat: the burst of a drop, and slow ones to music
+    // without drums.
     fn free_strokes(&mut self) {
         let since = self.time - self.stroke_at;
-        if self.confidence < 0.5 && self.quiet < SILENCE_STOP && since >= IDLE_GAP {
+        if self.burst > 0 && since >= BURST_GAP {
+            self.burst -= 1;
+            self.push_off(1.0);
+        } else if self.confidence < 0.5 && self.quiet < SILENCE_STOP && since >= IDLE_GAP {
             self.push_off(IDLE_STRENGTH);
         }
     }
@@ -226,7 +232,7 @@ impl State {
         self.kflux[self.flux_head] = f64::min(3.0, self.onsets[KICK].over);
     }
 
-    // Drops in the raw energy.
+    // Drops in the raw energy. On a drop the whole pod leaps.
     fn detect_drop(&mut self, energy: f64) {
         if energy < SILENCE {
             self.heard = 0.0;
@@ -270,6 +276,9 @@ impl State {
             && self.energy_fast > DROP_FLOOR;
         if jump && !warm && self.clock - self.drop_at > DROP_GAP {
             self.drop_at = self.clock;
+            self.burst = BURST;
+            self.cues.push(Cue::Drop);
+            self.push_off(1.0);
         }
         let age = self.clock - self.drop_at;
         self.drop = if !(0.0..=DROP_LIFE).contains(&age) {
