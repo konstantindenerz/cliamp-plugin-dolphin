@@ -1,11 +1,49 @@
 use crate::body::Trail;
 use crate::state::{
-    BANDS, Dolphin, GRID_STEP, HORIZON, LEN, SILENCE_STOP, State, TICK, V_VIS, View, ease, per_tick,
+    BANDS, Cue, Dolphin, GRID_STEP, HORIZON, LARGE, LEN, Leap, Mode, POD, SILENCE_STOP, State,
+    TICK, V_VIS, View, ease, per_tick,
 };
 use std::f64::consts::{PI, TAU};
 
 const CRUISE: f64 = 24.0; // units/s of the camera at 124 BPM
+const SHALLOW: f64 = 9.0; // depth it comes up to before a leap
 const TAIL_AT_BEAT: f64 = 1.3; // phase of the stroke on a beat: flukes level, fastest
+
+impl Leap {
+    // Height and top speed at the surface, for a dolphin of size 1. The
+    // speed keeps it smooth at 20 frames a second.
+    fn reach(self) -> (f64, f64) {
+        match self {
+            Leap::Hop => (7.0, 40.0),
+            Leap::Jump => (20.0, 55.0),
+        }
+    }
+}
+
+impl Dolphin {
+    // Lines up a leap that breaks the surface at breach_at.
+    fn leap(&mut self, leap: Leap, breach_at: f64) {
+        if !matches!(self.mode, Mode::Swim | Mode::Prep) {
+            return;
+        }
+        self.mode = Mode::Prep;
+        self.leap = leap;
+        self.breach_at = breach_at;
+    }
+
+    // Height and top speed of its leap. It stays on the panel.
+    fn measure(&self, leap: Leap, view: &View) -> (f64, f64) {
+        let (height, speed) = leap.reach();
+        let room = 0.8 * (HORIZON - view.top);
+        (f64::min(height * self.size, room), speed * self.size)
+    }
+
+    // How long it takes to the surface at that speed. That is long enough to
+    // turn upwards gently: late is better than a jerk.
+    fn run_up(&self, v0: f64) -> f64 {
+        f64::max(0.35, 3.0 * f64::max(1.0, self.y - HORIZON) / v0)
+    }
+}
 
 impl State {
     fn period(&self) -> f64 {
@@ -30,6 +68,44 @@ impl State {
         HORIZON + y * (1.0 - 0.6 * self.brk) - 2.0 * self.kick
     }
 
+    // Air time, speed at the surface and gravity of a leap. The air time is
+    // a whole number of beats, so it lands on a beat, and the speed stays
+    // below most.
+    fn plan(&self, (height, most): (f64, f64)) -> (f64, f64, f64) {
+        let beat = self.period();
+        let t = beat * f64::max(1.0, (4.0 * height / most / beat - 0.05).ceil());
+        (t, 4.0 * height / t, 8.0 * height / (t * t))
+    }
+
+    // The next one whose turn it is leaps.
+    fn leap_next(&mut self, leap: Leap, breach_at: f64) {
+        for k in 0..POD {
+            let i = (self.next + k) % POD;
+            let d = &mut self.pod[i];
+            if d.mode == Mode::Swim {
+                d.leap(leap, breach_at);
+                self.next = (i + 1) % POD;
+                return;
+            }
+        }
+    }
+
+    // A stroke beats the flukes harder for a moment. Two beats before every
+    // fourth one the next dolphin gets ready, so it breaks the surface on it.
+    // While the music builds up out of a break they hop on every beat.
+    fn stroke(&mut self, strength: f64) {
+        self.strokes += 1;
+        for d in &mut self.pod {
+            d.amp = f64::max(d.amp, 0.22 + 0.28 * strength);
+        }
+        let breach_at = self.time + 2.0 * self.period();
+        if self.brk > 0.3 && self.energy_fast > self.energy_mid * 1.15 {
+            self.leap_next(Leap::Hop, breach_at);
+        } else if self.strokes % 4 == 2 {
+            self.leap_next(Leap::Jump, breach_at);
+        }
+    }
+
     // The panel changed size. Each dolphin keeps its place in the pod, and
     // its distance from it in shares of the width. It also has to fit above
     // the floor of a flat panel.
@@ -42,6 +118,7 @@ impl State {
             d.trail.shift(x - d.x, f64::min(0.0, lowest - d.y));
             d.x = x;
             d.y = f64::min(d.y, lowest);
+            d.bias = 0.0;
         }
     }
 
@@ -50,9 +127,14 @@ impl State {
         f64::min(y, bottom)
     }
 
+    fn landed(&self, d: &mut Dolphin, home: f64) {
+        d.mode = Mode::Swim;
+        d.bias = (d.x - home).clamp(-40.0, 40.0);
+    }
+
     // Its speed on the panel, towards its place.
     fn steer(&self, pod: &mut [Dolphin], i: usize, home: f64) {
-        let slot = home.clamp(pod[i].len() * 0.6, self.view.width - 6.0);
+        let slot = (home + pod[i].bias).clamp(pod[i].len() * 0.6, self.view.width - 6.0);
         let d = &pod[i];
         // Two side by side at about the same depth give way to each other, or
         // their outlines tangle.
@@ -72,9 +154,120 @@ impl State {
 
     fn swim(&self, d: &mut Dolphin, bottom: f64, pace: f64) {
         d.phase += TICK * PI / self.period() * pace;
-        let target = self.depth_of(d, bottom);
+        let mut target = self.depth_of(d, bottom);
+        if d.mode == Mode::Prep {
+            let y = HORIZON + SHALLOW * d.size + 2.0 * libm::sin(d.phase);
+            target = f64::min(y, bottom);
+        }
         d.vy += ((target - d.y) * 6.0 - d.vy * 3.5) * TICK;
         d.y += d.vy * TICK;
+        if d.mode == Mode::Prep {
+            let (air, v0, g) = self.plan(d.measure(d.leap, &self.view));
+            let need = d.run_up(v0);
+            if self.time >= d.breach_at - need {
+                d.mode = Mode::Rise;
+                d.rise_at = self.time;
+                d.rise_t = f64::max(need, d.breach_at - self.time);
+                d.y0 = d.y;
+                d.vy0 = d.vy;
+                d.v0 = v0;
+                d.air_t = air;
+                d.g = g;
+            }
+        }
+    }
+
+    // A Hermite curve to the surface, arriving at the speed of the leap, so
+    // position and speed stay continuous.
+    fn rise(&self, d: &mut Dolphin) {
+        let t = d.rise_t;
+        let u = f64::min(1.0, (self.time - d.rise_at) / t);
+        let (u2, u3) = (u * u, u * u * u);
+        d.y = (2.0 * u3 - 3.0 * u2 + 1.0) * d.y0
+            + (u3 - 2.0 * u2 + u) * t * d.vy0
+            + (3.0 * u2 - 2.0 * u3) * HORIZON
+            - (u3 - u2) * t * d.v0;
+        d.vy = ((6.0 * u2 - 6.0 * u) * d.y0
+            + (3.0 * u2 - 4.0 * u + 1.0) * t * d.vy0
+            + (6.0 * u - 6.0 * u2) * HORIZON
+            - (3.0 * u2 - 2.0 * u) * t * d.v0)
+            / t;
+        if u >= 1.0 {
+            d.mode = Mode::Air;
+            d.air_at = self.time;
+            d.vy = -d.v0;
+            d.vx = (d.vx + 0.15 * V_VIS).clamp(-0.3 * V_VIS, 0.6 * V_VIS);
+        }
+    }
+
+    fn fly(&self, d: &mut Dolphin, home: f64, bottom: f64) {
+        d.vy += d.g * TICK;
+        d.y += d.vy * TICK;
+        if d.x > self.view.width - 8.0 {
+            d.vx = f64::min(d.vx, 0.0);
+        }
+        if d.vy <= 0.0 || d.y <= self.surface_y(d.x + self.cam) + 2.0 {
+            return;
+        }
+        if d.size < LARGE {
+            self.landed(d, home);
+            return;
+        }
+        // A long body keeps its speed into the water and levels out at its
+        // depth in one curve. Otherwise its tail stands in the air while the
+        // rest crawls after the head.
+        let hv = self.vis_v + d.ahead_v + d.vx;
+        d.mode = Mode::Dive;
+        d.dive_at = self.time;
+        d.dive_v = (hv * hv + d.vy * d.vy).sqrt();
+        d.dive_a = libm::atan2(d.vy, hv);
+        d.dive_v0 = d.dive_v;
+        let need = f64::max(1.0, self.depth_of(d, bottom) - d.y);
+        let radius = need / f64::max(0.05, 1.0 - libm::cos(d.dive_a));
+        d.dive_r = radius.clamp(0.45 * d.len(), 0.8 * d.len());
+    }
+
+    fn dive(&self, d: &mut Dolphin, home: f64, bottom: f64) {
+        d.dive_v *= libm::exp(-TICK / 1.5);
+        // Straight on while the curve would level out above its depth.
+        if self.depth_of(d, bottom) - d.y <= d.dive_r * (1.0 - libm::cos(d.dive_a)) {
+            d.dive_a = f64::max(0.0, d.dive_a - d.dive_v / d.dive_r * TICK);
+        }
+        d.vy = d.dive_v * libm::sin(d.dive_a);
+        d.y = f64::min(d.y + d.vy * TICK, bottom);
+        let [x, y] = self.flukes(d);
+        let under = y > self.surface_y(x) + 1.0;
+        let late = self.time - d.dive_at > 3.0 * d.len() / d.dive_v0;
+        if under && d.dive_a < 0.05 || late {
+            self.landed(d, home);
+        }
+    }
+
+    // Where its flukes are in the world.
+    fn flukes(&self, d: &Dolphin) -> [f64; 2] {
+        let [x, y] = d.trail.back(d.len());
+        [x - self.vis - d.ahead + self.cam, y]
+    }
+
+    // A leap rises and falls fast against the water passing by, so its path
+    // would be a hairpin the body can't follow. In the air it goes faster
+    // through the water instead, which only widens the arc.
+    fn run_ahead(&self, d: &mut Dolphin) {
+        let passing = self.vis_v + d.vx;
+        if d.mode == Mode::Dive {
+            d.ahead_v = f64::max(0.0, d.dive_v * libm::cos(d.dive_a) - passing);
+        } else {
+            let mut want = 0.0;
+            if matches!(d.mode, Mode::Rise | Mode::Air) {
+                want = ((0.9 * d.len() * d.g).sqrt() - passing).clamp(0.0, 3.0 * V_VIS);
+            }
+            if d.mode == Mode::Rise {
+                let u = f64::min(1.0, (self.time - d.rise_at) / d.rise_t);
+                want *= u * u;
+            }
+            d.ahead_v += (want - d.ahead_v) * ease(0.3);
+        }
+        d.ahead += d.ahead_v * TICK;
     }
 
     // active is false in a pause.
@@ -97,21 +290,32 @@ impl State {
             + 12.0 * f64::min(1.0, width / 220.0) * libm::sin(self.time * 0.37 + n * 2.1)
             + self.drop * f64::min(width * 0.14, 40.0)
             - self.brk * f64::min(width * 0.06, 16.0);
-        self.steer(pod, i, home);
+        if d.mode != Mode::Air {
+            self.steer(pod, i, home);
+        }
         let d = &mut pod[i];
+        d.bias *= libm::exp(-TICK / 4.0);
+
         let bottom = self.view.floor - 4.0 - 0.1 * d.len();
-        self.swim(d, bottom, pace);
+        match d.mode {
+            Mode::Swim | Mode::Prep => self.swim(d, bottom, pace),
+            Mode::Rise => self.rise(d),
+            Mode::Air => self.fly(d, home, bottom),
+            Mode::Dive => self.dive(d, home, bottom),
+        }
         d.x += d.vx * TICK;
 
         // Far off the right edge it comes back from the left.
-        if d.x - d.len() > width + 10.0 {
+        if d.mode == Mode::Swim && d.x - d.len() > width + 10.0 {
             d.x = -4.0;
             d.vx = V_VIS;
-            d.trail = Trail::straight(d.x + self.vis, d.y);
+            d.bias = 0.0;
+            d.trail = Trail::straight(d.x + self.vis + d.ahead, d.y);
         }
 
-        d.heading = libm::atan2(d.vy, self.vis_v + d.vx);
-        d.trail.push(d.x + self.vis, d.y);
+        self.run_ahead(d);
+        d.heading = libm::atan2(d.vy, self.vis_v + d.ahead_v + d.vx);
+        d.trail.push(d.x + self.vis + d.ahead, d.y);
     }
 
     // How much of the motion comes as a push per beat: all on a sure beat,
@@ -165,9 +369,14 @@ impl State {
         self.vis += self.vis_v * TICK;
     }
 
-    // A tick of the scene. active is false in a pause: everything
-    // coasts.
+    // A tick of the scene. active is false in a pause: nobody leaps,
+    // everything coasts.
     pub fn world(&mut self, active: bool) {
+        for cue in std::mem::take(&mut self.cues) {
+            match cue {
+                Cue::Stroke(strength) => self.stroke(strength),
+            }
+        }
         // Everything that passes by goes with how fast the music feels,
         // without a beat a little slow.
         let mut feel = 0.8;
@@ -192,6 +401,9 @@ impl State {
 
         let mut pod = std::mem::take(&mut self.pod);
         for i in 0..pod.len() {
+            if !active && pod[i].mode == Mode::Prep {
+                pod[i].mode = Mode::Swim;
+            }
             self.move_dolphin(&mut pod, i, active);
         }
         self.pod = pod;

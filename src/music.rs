@@ -1,4 +1,4 @@
-use crate::state::{BANDS, FLUX_LEN, NEVER, SILENCE_STOP, State, TICK, per_tick};
+use crate::state::{BANDS, Cue, FLUX_LEN, NEVER, SILENCE_STOP, State, TICK, per_tick};
 
 // The tempo is read every TEMPO_EVERY ticks. Hi-hats count half in the flux,
 // or the eighths pass for the beat.
@@ -7,6 +7,14 @@ const FLUX_WEIGHT: [f64; 3] = [1.0, 1.0, 0.5];
 // The drums, in the order of the onsets.
 const KICK: usize = 0;
 const SNARE: usize = 1;
+
+// Above ACCENT BPM every other stroke is weak, or the pod flails.
+const ACCENT: f64 = 120.0;
+const WEAK: f64 = 0.55;
+const KICK_GAP: f64 = 0.9; // s between strokes on kicks, while there is no tempo
+const LEAST_GAP: f64 = 0.33; // s between strokes on the beat, when it was just re-read
+const IDLE_GAP: f64 = 1.7; // strokes to music without a beat
+const IDLE_STRENGTH: f64 = 0.55;
 
 // A drop: the short energy average jumps above the long one.
 const DROP_RATIO: f64 = 1.5;
@@ -92,7 +100,13 @@ impl State {
         }
     }
 
-    // Thumps on the beats of the tempo, also where no kick was found.
+    fn push_off(&mut self, strength: f64) {
+        self.stroke_at = self.time;
+        self.cues.push(Cue::Stroke(strength));
+    }
+
+    // Thumps and strokes on the beats of the tempo, also where no kick was
+    // found.
     fn predict_beat(&mut self) {
         if !self.locked() {
             return;
@@ -104,13 +118,30 @@ impl State {
         // most of a beat since the last one.
         if phase < self.beat_phase && self.clock - self.predicted_at > 0.6 * period {
             self.predicted_at = self.clock;
-            // In fast music the beats in between thump a little less.
+            // In fast music the beats in between thump a little less, and
+            // the flukes only beat on the ones read.
             let on_read = !self.fast || (beats + 0.5).floor().rem_euclid(2.0) == 0.0;
             let amp = if on_read { 1.0 } else { 0.85 };
             self.thump(f64::min(1.0, self.confidence / SURE) * amp);
             self.pulse(amp, period);
+            if on_read {
+                self.beats += 1;
+                if self.quiet < SILENCE_STOP && self.time - self.stroke_at >= LEAST_GAP {
+                    let weak = 60.0 / self.beat > ACCENT && self.beats.is_multiple_of(2);
+                    let strength = 0.7 + 0.3 * self.loud;
+                    self.push_off(strength * if weak { WEAK } else { 1.0 });
+                }
+            }
         }
         self.beat_phase = phase;
+    }
+
+    // Slow strokes to music without drums.
+    fn free_strokes(&mut self) {
+        let since = self.time - self.stroke_at;
+        if self.confidence < 0.5 && self.quiet < SILENCE_STOP && since >= IDLE_GAP {
+            self.push_off(IDLE_STRENGTH);
+        }
     }
 
     // A drum was hit, `over` times as hard as it takes.
@@ -140,6 +171,9 @@ impl State {
                     }
                 }
                 self.thump(strength);
+                if self.confidence < 0.5 && self.time - self.stroke_at >= KICK_GAP {
+                    self.push_off(0.6 + 0.4 * strength);
+                }
             }
             SNARE => {
                 self.snare_at = self.clock;
@@ -293,6 +327,7 @@ impl State {
             (bands[BANDS - 3] + bands[BANDS - 2] + bands[BANDS - 1]) / 3.0,
             sum / BANDS as f64,
         );
+        self.free_strokes();
         self.world(true);
     }
 

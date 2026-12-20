@@ -37,8 +37,8 @@ impl Trail {
     }
 
     // Walks back from the head and puts a point every step units into out,
-    // the head first. Returns how many there are.
-    fn walk(&self, step: f64, out: &mut [Point]) -> usize {
+    // the head first. Returns how many there are and the end of the path.
+    fn walk(&self, step: f64, out: &mut [Point]) -> (usize, Point) {
         let mut p = self.at[self.head];
         out[0] = p;
         let (mut n, mut need, mut walked) = (1, step, 0.0);
@@ -58,7 +58,16 @@ impl Trail {
             walked += dl;
             p = q;
         }
-        n
+        (n, p)
+    }
+
+    // Where the head was dist units back.
+    pub fn back(&self, dist: f64) -> Point {
+        let mut out = [[0.0; 2]; 2];
+        match self.walk(dist, &mut out) {
+            (2, _) => out[1],
+            (_, end) => end,
+        }
     }
 }
 
@@ -75,7 +84,7 @@ impl Spine {
     pub fn new(d: &Dolphin, vis: f64) -> Spine {
         let seg = d.len() / (NODES - 1) as f64;
         let mut at = [[0.0; 2]; NODES];
-        let n = d.trail.walk(seg, &mut at);
+        let (n, _) = d.trail.walk(seg, &mut at);
         // The path ran out: go on straight.
         for k in n..NODES {
             let from = if k > 1 {
@@ -116,7 +125,7 @@ impl Spine {
         }
         // The stroke of the flukes turns the joints a little, so the body
         // keeps its length.
-        at[0][0] -= vis;
+        at[0][0] -= vis + d.ahead;
         for k in 1..NODES {
             let v = k as f64 / (NODES - 1) as f64;
             let e = ((v - 0.45) / 0.55).clamp(0.0, 1.0);

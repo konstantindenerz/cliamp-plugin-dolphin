@@ -97,6 +97,21 @@ impl View {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    Swim,
+    Prep, // comes up for a leap
+    Rise, // on its way to the surface
+    Air,
+    Dive, // a large one, until its tail is under water
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Leap {
+    Hop,
+    Jump,
+}
+
 pub struct Dolphin {
     pub i: usize,
     pub size: f64,
@@ -104,12 +119,33 @@ pub struct Dolphin {
     pub y: f64,
     pub vx: f64, // on the panel; the water passes at vis_v on top of that
     pub vy: f64,
+    pub ahead: f64, // how much further it got through the water than vis
+    pub ahead_v: f64,
     pub heading: f64, // 0 is facing right
-    pub lane: f64,    // its depth
-    pub phase: f64,   // of the slow up and down
-    pub tail: f64,    // of the stroke of the flukes
-    pub amp: f64,     // of the stroke, in rad at the tail
+    pub mode: Mode,
+    pub lane: f64,  // its depth
+    pub phase: f64, // of the slow up and down
+    pub tail: f64,  // of the stroke of the flukes
+    pub amp: f64,   // of the stroke, in rad at the tail
+    pub bias: f64,  // its place moves to where it landed, then back
     pub trail: Trail,
+
+    // The leap it is in.
+    pub leap: Leap,
+    pub breach_at: f64, // when it should break the surface
+    pub rise_at: f64,
+    pub rise_t: f64,
+    pub y0: f64, // where it began to rise
+    pub vy0: f64,
+    pub v0: f64, // speed at the surface
+    pub g: f64,
+    pub air_at: f64,
+    pub air_t: f64,
+    pub dive_at: f64,
+    pub dive_v: f64,
+    pub dive_v0: f64,
+    pub dive_a: f64, // angle of the dive
+    pub dive_r: f64, // radius of the curve back to level
 }
 
 impl Dolphin {
@@ -126,12 +162,31 @@ impl Dolphin {
             y,
             vx: 0.0,
             vy: 0.0,
+            ahead: 0.0,
+            ahead_v: 0.0,
             heading: 0.0,
+            mode: Mode::Swim,
             lane,
             phase: hash(n, 2.0) * TAU,
             tail: hash(n, 3.0) * TAU,
             amp: 0.22,
+            bias: 0.0,
             trail: Trail::straight(x, y),
+            leap: Leap::Hop,
+            breach_at: 0.0,
+            rise_at: 0.0,
+            rise_t: 0.0,
+            y0: 0.0,
+            vy0: 0.0,
+            v0: 0.0,
+            g: 0.0,
+            air_at: 0.0,
+            air_t: 0.0,
+            dive_at: 0.0,
+            dive_v: 0.0,
+            dive_v0: 0.0,
+            dive_a: 0.0,
+            dive_r: 0.0,
         }
     }
 
@@ -172,6 +227,12 @@ impl Onset {
     }
 }
 
+// What the music asks of the pod in a tick.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Cue {
+    Stroke(f64), // beat the flukes, this hard
+}
+
 pub struct State {
     pub view: View,
 
@@ -199,6 +260,7 @@ pub struct State {
     pub rival_count: u32,
     pub slow_count: u32,
     pub tempo_level: f64,
+    pub beats: u32,
     // Twice as fast as read: half the beat repeats about as well as the
     // beat. pace is how fast it feels, 1 at 124 BPM.
     pub fast: bool,
@@ -267,6 +329,10 @@ pub struct State {
     pub grid: f64,
     pub flow: f64, // time of the waves
     pub brk: f64,  // 0..1, how deep into a break
+    pub stroke_at: f64,
+    pub strokes: u32,
+    pub cues: Vec<Cue>,
+    pub next: usize, // whose turn it is to leap
 
     pub pod: Vec<Dolphin>,
 }
@@ -294,6 +360,7 @@ impl State {
             rival_count: 0,
             slow_count: 0,
             tempo_level: 0.0,
+            beats: 0,
             fast: false,
             half_fit: 0.0,
             pace: 1.0,
@@ -348,6 +415,10 @@ impl State {
             grid: 0.0,
             flow: 0.0,
             brk: 0.0,
+            stroke_at: NEVER,
+            strokes: 0,
+            cues: Vec::new(),
+            next: 0,
             pod: (0..POD).map(|i| Dolphin::new(i, &view)).collect(),
         }
     }
