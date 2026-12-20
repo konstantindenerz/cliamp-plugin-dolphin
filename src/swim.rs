@@ -1,10 +1,11 @@
 use crate::body::Trail;
 use crate::state::{
-    ACROBAT, BANDS, Cue, Dolphin, GRID_STEP, HORIZON, LARGE, LEN, Leap, Mode, POD, SILENCE_STOP,
-    State, TICK, V_VIS, View, ease, per_tick,
+    ACROBAT, BANDS, Cue, Dolphin, GRID_STEP, HORIZON, LARGE, LEN, Leap, Mode, POD, Part, Ripple,
+    SILENCE_STOP, State, TICK, V_VIS, View, ease, hash, per_tick,
 };
 use std::f64::consts::{PI, TAU};
 
+const MAX_PARTS: usize = 500;
 const CRUISE: f64 = 24.0; // units/s of the camera at 124 BPM
 const SHALLOW: f64 = 9.0; // depth it comes up to before a leap
 const TAIL_AT_BEAT: f64 = 1.3; // phase of the stroke on a beat: flukes level, fastest
@@ -75,6 +76,44 @@ impl State {
         HORIZON + y * (1.0 - 0.6 * self.brk) - 2.0 * self.kick
     }
 
+    fn add(&mut self, bubble: bool, [x, y]: [f64; 2], [vx, vy]: [f64; 2], life: f64) {
+        if self.parts.len() < MAX_PARTS {
+            self.parts.push(Part {
+                bubble,
+                x,
+                y,
+                vx,
+                vy,
+                life,
+                max: life,
+            });
+        }
+    }
+
+    // A crown of spray in a fan, so it reads as one sheet of water.
+    fn splash(&mut self, x: f64, y: f64, power: f64, vx: f64) {
+        let n = (8.0 + 18.0 * power).floor();
+        for k in 1..=n as usize {
+            let k = k as f64;
+            let jitter = (hash(self.time * 31.0 + k, 20.0) - 0.5) * 0.2;
+            let a = PI * (0.12 + 0.76 * (k - 0.5) / n) + jitter;
+            let speed = (30.0 + 26.0 * hash(self.time * 13.0 + k, 22.0)) * power;
+            let life = 0.5 + 0.5 * hash(self.time * 7.0 + k, 23.0);
+            let (c, s) = (libm::cos(a), libm::sin(a));
+            self.add(
+                false,
+                [x + c * 2.0, y],
+                [-c * speed + vx * 0.3, -s * speed],
+                life,
+            );
+        }
+        self.ripples.push(Ripple {
+            x,
+            at: self.time,
+            power,
+        });
+    }
+
     // Air time, speed at the surface and gravity of a leap. The air time is
     // a whole number of beats, so it lands on a beat, and the speed stays
     // below most.
@@ -129,6 +168,13 @@ impl State {
                 d.encore = Some(flip);
             }
         }
+        let step = f64::max(12.0, self.view.width / 24.0);
+        let mut x = 6.0;
+        while x <= self.view.width {
+            let at = self.cam + x + hash(x, 25.0) * 8.0;
+            self.splash(at, self.surface_y(at), 0.6, self.cam_v);
+            x += step;
+        }
     }
 
     // The panel changed size. Each dolphin keeps its place in the pod, and
@@ -145,6 +191,8 @@ impl State {
             d.y = f64::min(d.y, lowest);
             d.bias = 0.0;
         }
+        self.parts.clear();
+        self.ripples.clear();
     }
 
     fn depth_of(&self, d: &Dolphin, bottom: f64) -> f64 {
@@ -317,6 +365,41 @@ impl State {
         ]
     }
 
+    // Splashes, bubbles under water and drops from the flukes in the air.
+    fn spray(&mut self, d: &mut Dolphin) {
+        let x = d.x + self.cam;
+        let surf = self.surface_y(x);
+        let above = d.y < surf;
+        if above != d.above {
+            // Coming down throws more water than going up.
+            let power = if above { 0.6 } else { 1.0 };
+            self.splash(
+                x,
+                surf,
+                power * if self.drop > 0.3 { 1.4 } else { 1.0 },
+                d.vx,
+            );
+            d.above = above;
+        }
+        let [x, y] = self.flukes(d);
+        d.wake += TICK
+            * if d.mode == Mode::Air {
+                12.0
+            } else {
+                5.0 + 8.0 * self.kick + d.vy.abs() * 0.12
+            };
+        while d.wake >= 1.0 {
+            d.wake -= 1.0;
+            let r = hash(self.time * 41.0 + (d.i + 1) as f64, 27.0);
+            if y > self.surface_y(x) + 1.0 {
+                let from = [x, y + (r - 0.5) * 3.0];
+                self.add(true, from, [(r - 0.5) * 4.0, -6.0 - r * 8.0], 0.8 + r * 1.2);
+            } else if d.mode == Mode::Air {
+                self.add(false, [x, y], [(r - 0.5) * 8.0, r * 10.0], 0.4 + r * 0.5);
+            }
+        }
+    }
+
     // active is false in a pause.
     fn move_dolphin(&mut self, pod: &mut [Dolphin], i: usize, active: bool) {
         let n = (i + 1) as f64;
@@ -364,6 +447,25 @@ impl State {
         d.heading = libm::atan2(d.vy, self.vis_v + d.ahead_v + d.vx);
         let [x, y] = self.head(d);
         d.trail.push(x, y);
+        self.spray(d);
+    }
+
+    // Moves a particle by a tick. Returns whether it is still there.
+    fn drift(&self, q: &mut Part) -> bool {
+        q.vy += if q.bubble { -4.0 } else { 100.0 } * TICK;
+        q.x += q.vx * TICK;
+        q.y += q.vy * TICK;
+        q.life -= TICK;
+        // The waves stay within 10 units of the water line.
+        let near = (q.y - HORIZON).abs() < 10.0;
+        let surf = if near { self.surface_y(q.x) } else { HORIZON };
+        let under = q.y > surf + 1.0;
+        q.life > 0.0
+            && if q.bubble {
+                under
+            } else {
+                !(q.vy > 0.0 && under)
+            }
     }
 
     // How much of the motion comes as a push per beat: all on a sure beat,
@@ -456,5 +558,10 @@ impl State {
             self.move_dolphin(&mut pod, i, active);
         }
         self.pod = pod;
+        let mut parts = std::mem::take(&mut self.parts);
+        parts.retain_mut(|q| self.drift(q));
+        self.parts = parts;
+        let time = self.time;
+        self.ripples.retain(|r| time - r.at < 1.5);
     }
 }

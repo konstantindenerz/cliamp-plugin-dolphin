@@ -28,6 +28,7 @@ const NOISE: usize = 4096;
 // The color ramps of a frame. A drop shifts most of them.
 struct Palette {
     foam: Ramp,
+    foam_plain: Ramp,
     below: Ramp, // the fainter line under the surface
     hot: Ramp,
     body: Ramp,
@@ -103,6 +104,7 @@ impl Palette {
         let body = mix(c.dolphin, c.drop, 0.55 * drop);
         Palette {
             foam: ramp(foam),
+            foam_plain: ramp(c.foam),
             below: ramp(mix(foam, c.sea, 0.4)),
             hot: ramp(c.hot),
             body: ramp(body),
@@ -179,6 +181,15 @@ impl Canvas {
     fn place(&self, [x, y]: Point) -> Point {
         let View { unit, top, .. } = self.view;
         [x * unit, (y - top) * unit]
+    }
+
+    // A dot of the scene in units.
+    fn dot(&mut self, x: f64, y: f64, ramp: &Ramp, brightness: f64) {
+        let level = level_of(brightness);
+        if level > 0 {
+            let [x, y] = self.place([x, y]);
+            self.put(x, y, ramp, level, SCENE);
+        }
     }
 
     // A line in units. every > 1 leaves gaps.
@@ -273,6 +284,21 @@ impl Canvas {
         }
     }
 
+    fn draw_parts(&mut self, s: &State, p: &Palette) {
+        let snap = f64::min(1.5, s.snap);
+        let most = if self.lod >= 2 { 300 } else { 500 };
+        for q in s.parts.iter().take(most) {
+            let (x, left) = (q.x - s.cam, q.life / q.max);
+            if q.bubble {
+                self.dot(x, q.y, &p.foam_plain, 1.0 + (left + 0.5).floor());
+                continue;
+            }
+            let level = level_of(2.0 + 4.0 * left + 2.0 * snap);
+            let [x, y] = self.place([x, q.y]);
+            self.put(x, y, &p.foam, level, FRONT);
+        }
+    }
+
     // Turns the cells into lines of colored Braille and clears them.
     fn encode(&mut self) -> String {
         let mut out = String::with_capacity(self.bytes + self.bytes / 8);
@@ -327,6 +353,7 @@ impl Canvas {
         for (n, shape) in shapes.iter().enumerate() {
             self.draw_dolphin(s, &p, &s.pod[order[n]], shape, n + 1);
         }
+        self.draw_parts(s, &p);
         self.encode()
     }
 }

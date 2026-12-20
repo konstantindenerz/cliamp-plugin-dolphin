@@ -130,6 +130,8 @@ pub struct Dolphin {
     pub tail: f64,  // of the stroke of the flukes
     pub amp: f64,   // of the stroke, in rad at the tail
     pub bias: f64,  // its place moves to where it landed, then back
+    pub above: bool,
+    pub wake: f64,
     pub trail: Trail,
 
     // The leap it is in.
@@ -175,6 +177,8 @@ impl Dolphin {
             tail: hash(n, 3.0) * TAU,
             amp: 0.22,
             bias: 0.0,
+            above: false,
+            wake: 0.0,
             trail: Trail::straight(x, y),
             leap: Leap::Hop,
             breach_at: 0.0,
@@ -200,6 +204,23 @@ impl Dolphin {
     pub fn len(&self) -> f64 {
         LEN * self.size
     }
+}
+
+// Spray, drops and bubbles, in the world.
+pub struct Part {
+    pub bubble: bool,
+    pub x: f64,
+    pub y: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub life: f64, // s left
+    pub max: f64,
+}
+
+pub struct Ripple {
+    pub x: f64,
+    pub at: f64,
+    pub power: f64,
 }
 
 // Kick, snare, hi-hat. A hit is a rise over bands from..=to that tops
@@ -343,6 +364,8 @@ pub struct State {
     pub next: usize, // whose turn it is to leap
 
     pub pod: Vec<Dolphin>,
+    pub parts: Vec<Part>,
+    pub ripples: Vec<Ripple>,
 }
 
 impl State {
@@ -429,6 +452,8 @@ impl State {
             cues: Vec::new(),
             next: 0,
             pod: (0..POD).map(|i| Dolphin::new(i, &view)).collect(),
+            parts: Vec::new(),
+            ripples: Vec::new(),
         }
     }
 
