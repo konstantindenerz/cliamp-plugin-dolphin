@@ -4,6 +4,7 @@ use crate::theme::{Colors, Key, RESET, Rgb, channels, key, mix};
 use std::fmt::Write;
 
 mod pod;
+mod sky;
 
 // Braille bit of each dot in a cell, row by row.
 pub const DOT: [u8; 8] = [1, 8, 2, 16, 4, 32, 64, 128];
@@ -31,6 +32,10 @@ struct Palette {
     foam_plain: Ramp,
     below: Ramp, // the fainter line under the surface
     hot: Ramp,
+    cloud: Ramp,
+    edge: Ramp, // of the islands
+    shore: Ramp,
+    flare: Ramp,
     body: Ramp,
     under: Ramp, // a body under water
     belly: Ramp,
@@ -62,8 +67,11 @@ pub struct Canvas {
     view: View,
     noise: Vec<f64>, // for the stipple, cheaper than hashing every dot
 
-    spans: Vec<Vec<Span>>,     // per row of dots
-    surf: Vec<f64>,            // the water line in units, per column of dots
+    spans: Vec<Vec<Span>>, // per row of dots
+    surf: Vec<f64>,        // the water line in units, per column of dots
+    island: Vec<f64>,      // the top of an island there, infinite without one
+    islands: Vec<sky::Island>,
+    sun: sky::Disc,
     ghosts: [Vec<Point>; POD], // the backs as drawn last, for the afterimage
 
     kick: f64,
@@ -107,6 +115,10 @@ impl Palette {
             foam_plain: ramp(c.foam),
             below: ramp(mix(foam, c.sea, 0.4)),
             hot: ramp(c.hot),
+            cloud: ramp(mix(c.horizon, c.sun, 0.4)),
+            edge: ramp(mix(c.horizon, c.back, 0.5)),
+            shore: ramp(mix(mix(c.horizon, c.sun, 0.55), c.drop, 0.5 * drop)),
+            flare: ramp(mix(c.sun, c.drop, 0.5)),
             body: ramp(body),
             under: ramp(mix(body, c.sea, 0.3)),
             belly: ramp(mix(c.belly, c.drop, 0.55 * drop)),
@@ -131,6 +143,9 @@ impl Canvas {
             noise: (1..=NOISE).map(|i| hash(i as f64, 61.0)).collect(),
             spans: Vec::new(),
             surf: Vec::new(),
+            island: Vec::new(),
+            islands: Vec::new(),
+            sun: sky::Disc::default(),
             ghosts: Default::default(),
             kick: 0.0,
             bytes: 0,
@@ -150,6 +165,7 @@ impl Canvas {
         self.backs = vec![0; cells];
         self.spans = (0..4 * rows).map(|_| Vec::new()).collect();
         self.surf = vec![HORIZON; 2 * cols];
+        self.island = vec![f64::INFINITY; 2 * cols];
         self.ghosts = Default::default();
         self.bytes = 4 * cells;
     }
@@ -215,6 +231,17 @@ impl Canvas {
         self.surf[usize::min((x * self.view.unit) as usize, self.surf.len() - 1)]
     }
 
+    // The columns of dots between two x in units.
+    fn columns(&self, from: f64, to: f64) -> std::ops::RangeInclusive<usize> {
+        let unit = self.view.unit;
+        let last = f64::min(self.w - 1.0, (to * unit).floor());
+        if last < 0.0 {
+            #[allow(clippy::reversed_empty_ranges)]
+            return 1..=0;
+        }
+        (from * unit) as usize..=last as usize
+    }
+
     // The waves of this frame. They flatten a little next to a dolphin at
     // the surface, so its outline doesn't drown in the line.
     fn shape_water(&mut self, s: &State) {
@@ -237,7 +264,8 @@ impl Canvas {
         }
     }
 
-    // The background of the cells: the sky and the sea.
+    // The background of the cells: the sky, the sun and the islands,
+    // and the sea.
     fn draw_ground(&mut self, s: &State, colors: &Colors) {
         let View {
             unit, top, floor, ..
@@ -251,19 +279,36 @@ impl Canvas {
             let sky = mix(sky, colors.drop, 0.3 * s.drop * u * u);
             let sea = mix(colors.sea, colors.deep, libm::pow(v, 0.6));
             let sea = mix(sea, colors.drop, 0.18 * s.drop * (1.0 - v));
-            let [sky_k, sea_k] = [sky, sea].map(|c| tint(colors, c));
+            let shade = mix(sky, colors.back, 0.45); // an island
+            let [sky_k, sea_k, shade_k] = [sky, sea, shade].map(|c| tint(colors, c));
             let (above, below) = (y - half, y + half);
+            let sun = self.sun.cells(above, below, s, colors);
             for col in 0..self.cols {
-                let surf = self.surf[col * 2 + 1];
+                let x = col * 2 + 1;
+                let (surf, island) = (self.surf[x], self.island[x]);
+                let behind = match sun {
+                    Some((c, from, to)) if (from..=to).contains(&(x as f64 / unit)) => Some(c),
+                    _ => None,
+                };
+                // A line that runs through the cell: as much of the color
+                // below it as lies below.
+                let share = |line: f64, steps: f64| {
+                    ((below - line) / (below - above) * steps + 0.5).floor() / steps
+                };
                 self.backs[row * self.cols + col] = if above >= surf {
                     sea_k
                 } else if below > surf {
-                    // The water line runs through the cell: as much of the
-                    // sea as lies below it.
-                    let share = ((below - surf) / (below - above) * 8.0 + 0.5).floor() / 8.0;
-                    tint(colors, mix(sky, sea, share))
+                    let up = if island <= above { shade } else { sky };
+                    tint(colors, mix(up, sea, share(surf, 8.0)))
+                } else if above >= island {
+                    shade_k
+                } else if below > island {
+                    tint(
+                        colors,
+                        mix(behind.unwrap_or(sky), shade, share(island, 6.0)),
+                    )
                 } else {
-                    sky_k
+                    behind.map_or(sky_k, |c| tint(colors, c))
                 };
             }
         }
@@ -334,7 +379,9 @@ impl Canvas {
     pub fn draw(&mut self, s: &State, colors: &Colors) -> String {
         self.kick = s.kick;
         let p = Palette::new(s, colors);
+        self.sun = sky::Disc::new(s, &self.view);
         self.shape_water(s);
+        self.place_islands(s);
 
         // The dolphins claim their dots first, the large one in front first,
         // so the scene and the ones behind stay out of them.
@@ -349,6 +396,7 @@ impl Canvas {
         }
         self.draw_ground(s, colors);
         self.draw_glow(&order, colors);
+        self.draw_sky(s, &p, colors);
         self.draw_line(s, &p);
         for (n, shape) in shapes.iter().enumerate() {
             self.draw_dolphin(s, &p, &s.pod[order[n]], shape, n + 1);
