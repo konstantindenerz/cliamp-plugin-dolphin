@@ -356,8 +356,9 @@ pub struct State {
     pub vis: f64,
     pub vis_v: f64,
     pub grid: f64,
-    pub flow: f64, // time of the waves
-    pub brk: f64,  // 0..1, how deep into a break
+    pub flow: f64,  // time of the waves
+    pub brk: f64,   // 0..1, how deep into a break
+    pub punch: f64, // the jolt of a drop
     pub stroke_at: f64,
     pub strokes: u32,
     pub cues: Vec<Cue>,
@@ -447,6 +448,7 @@ impl State {
             grid: 0.0,
             flow: 0.0,
             brk: 0.0,
+            punch: 0.0,
             stroke_at: NEVER,
             strokes: 0,
             cues: Vec::new(),

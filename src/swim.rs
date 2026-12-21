@@ -541,6 +541,12 @@ impl State {
         } else {
             self.brk -= self.brk * per_tick(6.0);
         }
+        let age = self.clock - self.drop_at;
+        self.punch = if age >= 0.0 {
+            libm::exp(-age / 0.5)
+        } else {
+            0.0
+        };
         self.flow += TICK * (self.pace + 0.6 * self.drop - 0.4 * self.brk);
         // The clock stands in a pause, so rest fades pulse_amp instead.
         let since = f64::max(0.0, self.clock - self.pulse_at);

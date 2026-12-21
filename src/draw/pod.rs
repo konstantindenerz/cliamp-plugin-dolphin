@@ -89,7 +89,7 @@ impl Canvas {
     // Marks the dots under the outline and one around it, so the scene and
     // the dolphins further back stay out.
     pub(super) fn claim(&mut self, shape: &Shape, rank: Rank) {
-        let outline: Vec<Point> = shape.outline.iter().map(|p| self.place(*p)).collect();
+        let outline: Vec<Point> = shape.outline.iter().map(|p| self.place(*p, rank)).collect();
         let top = outline.iter().fold(f64::MAX, |top, p| top.min(p[1]));
         let foot = outline.iter().fold(f64::MIN, |foot, p| foot.max(p[1]));
         let from = f64::max(0.0, top.floor() - 1.0) as usize;
@@ -257,7 +257,7 @@ impl Canvas {
                 if self.noise(i * 7.0 + k * 131.0 + (d.i + 1) as f64 * 977.0) < density {
                     let at = spine.point(v, off, 0.0);
                     let level = if at[1] < self.surf_at(at[0]) { 3 } else { 2 };
-                    let [x, y] = self.place(at);
+                    let [x, y] = self.place(at, rank);
                     self.put(x, y, &p.belly, level, rank);
                 }
                 off += step;
@@ -291,7 +291,7 @@ impl Canvas {
         if d.len() * self.view.unit <= 60.0 {
             return;
         }
-        let [x, y] = self.place(spine.point(0.1, 0.012, 0.0));
+        let [x, y] = self.place(spine.point(0.1, 0.012, 0.0), super::FRONT);
         if (0.0..self.w).contains(&x) && (0.0..self.h).contains(&y) {
             let (x, y) = (x as usize, y as usize);
             self.dots[y / 4 * self.cols + x / 2] &= !DOT[y % 4 * 2 + x % 2];

@@ -1,10 +1,11 @@
 use crate::body::{Point, Spine};
-use crate::state::{HORIZON, LEN, POD, SIZES, State, View, hash};
+use crate::state::{BANDS, HORIZON, LEN, POD, SIZES, State, View, hash};
 use crate::theme::{Colors, Key, RESET, Rgb, channels, key, mix};
 use std::fmt::Write;
 
 mod pod;
 mod sky;
+mod water;
 
 // Braille bit of each dot in a cell, row by row.
 pub const DOT: [u8; 8] = [1, 8, 2, 16, 4, 32, 64, 128];
@@ -31,15 +32,20 @@ struct Palette {
     foam: Ramp,
     foam_plain: Ramp,
     below: Ramp, // the fainter line under the surface
+    sun: Ramp,
     hot: Ramp,
     cloud: Ramp,
     edge: Ramp, // of the islands
     shore: Ramp,
+    grid: Ramp,
+    grid_hot: Ramp,
+    streak: Ramp,
     flare: Ramp,
     body: Ramp,
     under: Ramp, // a body under water
     belly: Ramp,
     rim: Ramp, // light on the back
+    eq: [Ramp; BANDS],
 }
 
 // The dots x0..=x1 of a row belong to the dolphin of that rank, with a dot
@@ -75,6 +81,8 @@ pub struct Canvas {
     ghosts: [Vec<Point>; POD], // the backs as drawn last, for the afterimage
 
     kick: f64,
+    shake: f64, // dots the scene jumps sideways on a drop
+    frame: u32,
     bytes: usize, // of the last frame
 }
 
@@ -114,15 +122,23 @@ impl Palette {
             foam: ramp(foam),
             foam_plain: ramp(c.foam),
             below: ramp(mix(foam, c.sea, 0.4)),
+            sun: ramp(c.sun),
             hot: ramp(c.hot),
             cloud: ramp(mix(c.horizon, c.sun, 0.4)),
             edge: ramp(mix(c.horizon, c.back, 0.5)),
             shore: ramp(mix(mix(c.horizon, c.sun, 0.55), c.drop, 0.5 * drop)),
+            grid: ramp(mix(c.grid, c.drop, 0.6 * drop)),
+            grid_hot: ramp(mix(mix(c.grid, c.hot, 0.35), c.drop, 0.6 * drop)),
+            streak: ramp(mix(c.foam, c.sea, 0.45)),
             flare: ramp(mix(c.sun, c.drop, 0.5)),
             body: ramp(body),
             under: ramp(mix(body, c.sea, 0.3)),
             belly: ramp(mix(c.belly, c.drop, 0.55 * drop)),
             rim: ramp(mix(body, c.sun, 0.45)),
+            eq: std::array::from_fn(|i| {
+                let bar = mix(c.sun, c.sun2, i as f64 / (BANDS - 1) as f64);
+                ramp(mix(bar, c.drop, drop))
+            }),
         }
     }
 }
@@ -148,6 +164,8 @@ impl Canvas {
             sun: sky::Disc::default(),
             ghosts: Default::default(),
             kick: 0.0,
+            shake: 0.0,
+            frame: 0,
             bytes: 0,
         }
     }
@@ -193,17 +211,19 @@ impl Canvas {
         }
     }
 
-    // Where a point in units is on the panel.
-    fn place(&self, [x, y]: Point) -> Point {
+    // Where a point in units is on the panel. The scene shakes on a drop,
+    // the dolphins don't.
+    fn place(&self, [x, y]: Point, rank: Rank) -> Point {
+        let shake = if rank == SCENE { self.shake } else { 0.0 };
         let View { unit, top, .. } = self.view;
-        [x * unit, (y - top) * unit]
+        [x * unit + shake, (y - top) * unit]
     }
 
     // A dot of the scene in units.
     fn dot(&mut self, x: f64, y: f64, ramp: &Ramp, brightness: f64) {
         let level = level_of(brightness);
         if level > 0 {
-            let [x, y] = self.place([x, y]);
+            let [x, y] = self.place([x, y], SCENE);
             self.put(x, y, ramp, level, SCENE);
         }
     }
@@ -214,7 +234,7 @@ impl Canvas {
             return;
         }
         let level = level.min(LIT);
-        let ([x0, y0], [x1, y1]) = (self.place(a), self.place(b));
+        let ([x0, y0], [x1, y1]) = (self.place(a, rank), self.place(b, rank));
         let n = f64::max((x1 - x0).abs(), (y1 - y0).abs()).floor() + 1.0;
         if n > 4.0 * (self.w + self.h) {
             return;
@@ -264,12 +284,13 @@ impl Canvas {
         }
     }
 
-    // The background of the cells: the sky, the sun and the islands,
-    // and the sea.
+    // The background of the cells: the sky, the sun and the islands, the sea
+    // and the glow of the floor.
     fn draw_ground(&mut self, s: &State, colors: &Colors) {
         let View {
             unit, top, floor, ..
         } = self.view;
+        let grid_top = water::grid_top(&self.view);
         let half = 2.0 / unit; // half the height of a cell
         for row in 0..self.rows {
             let y = (row * 4 + 2) as f64 / unit + top;
@@ -278,7 +299,16 @@ impl Canvas {
             let sky = mix(colors.sky, colors.horizon, libm::pow(u, 1.6));
             let sky = mix(sky, colors.drop, 0.3 * s.drop * u * u);
             let sea = mix(colors.sea, colors.deep, libm::pow(v, 0.6));
-            let sea = mix(sea, colors.drop, 0.18 * s.drop * (1.0 - v));
+            let mut sea = mix(sea, colors.drop, 0.18 * s.drop * (1.0 - v));
+            if y > grid_top {
+                // The floor glows in the color of the grid towards the front.
+                let near = (y - grid_top) / (floor - grid_top);
+                sea = mix(
+                    sea,
+                    colors.grid,
+                    (0.2 + 0.22 * self.kick) * libm::pow(near, 1.5),
+                );
+            }
             let shade = mix(sky, colors.back, 0.45); // an island
             let [sky_k, sea_k, shade_k] = [sky, sea, shade].map(|c| tint(colors, c));
             let (above, below) = (y - half, y + half);
@@ -314,21 +344,6 @@ impl Canvas {
         }
     }
 
-    // The water line, with a fainter one under it.
-    fn draw_line(&mut self, s: &State, p: &Palette) {
-        let unit = self.view.unit;
-        let level = LIT.min(5 + (2.0 * self.kick + s.drop + 0.5) as usize);
-        let phase = (s.cam * unit).floor();
-        for x in 0..self.surf.len() {
-            let y = (self.surf[x] - self.view.top) * unit;
-            let at = x as f64;
-            self.put(at, y, &p.foam, level, SCENE);
-            if (at + phase) % 2.0 == 0.0 {
-                self.put(at, y + 2.0 * unit, &p.below, 2, SCENE);
-            }
-        }
-    }
-
     fn draw_parts(&mut self, s: &State, p: &Palette) {
         let snap = f64::min(1.5, s.snap);
         let most = if self.lod >= 2 { 300 } else { 500 };
@@ -339,7 +354,7 @@ impl Canvas {
                 continue;
             }
             let level = level_of(2.0 + 4.0 * left + 2.0 * snap);
-            let [x, y] = self.place([x, q.y]);
+            let [x, y] = self.place([x, q.y], SCENE);
             self.put(x, y, &p.foam, level, FRONT);
         }
     }
@@ -377,7 +392,18 @@ impl Canvas {
     }
 
     pub fn draw(&mut self, s: &State, colors: &Colors) -> String {
+        self.frame = self.frame.wrapping_add(1);
         self.kick = s.kick;
+        // A drop shakes it two dots sideways, every other frame the other
+        // way.
+        self.shake = 0.0;
+        if s.punch > 0.15 {
+            self.shake = if self.frame.is_multiple_of(2) {
+                2.0
+            } else {
+                -2.0
+            };
+        }
         let p = Palette::new(s, colors);
         self.sun = sky::Disc::new(s, &self.view);
         self.shape_water(s);
@@ -397,7 +423,7 @@ impl Canvas {
         self.draw_ground(s, colors);
         self.draw_glow(&order, colors);
         self.draw_sky(s, &p, colors);
-        self.draw_line(s, &p);
+        self.draw_water(s, &p);
         for (n, shape) in shapes.iter().enumerate() {
             self.draw_dolphin(s, &p, &s.pod[order[n]], shape, n + 1);
         }
