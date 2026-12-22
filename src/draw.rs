@@ -7,6 +7,8 @@ mod pod;
 mod sky;
 mod water;
 
+pub const MAX_LOD: usize = 4;
+
 // Braille bit of each dot in a cell, row by row.
 pub const DOT: [u8; 8] = [1, 8, 2, 16, 4, 32, 64, 128];
 

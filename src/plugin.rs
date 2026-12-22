@@ -1,4 +1,4 @@
-use crate::draw::Canvas;
+use crate::draw::{Canvas, MAX_LOD};
 use crate::state::{BANDS, NEVER, State, TICK, View};
 use crate::theme::{self, Colors, THEMES, Theme};
 use cliamp_plugin::Value;
@@ -11,6 +11,14 @@ const MAX_STEPS: usize = 4;
 const PAUSE_GAP: f64 = 0.25;
 const PAUSE_STEPS: usize = 10;
 const DRAW_GAP: f64 = 0.04; // cliamp shows 20 frames a second
+
+// cliamp gives a frame 50 ms and closes the plugin if it takes longer. Two
+// draws in a row slower than SLOW drop a level of detail, leaving room for
+// a busy moment and for cliamp. A level comes back only after a second of
+// draws far below that, or the picture would flicker between two.
+const SLOW: f64 = 0.025;
+const FAST: f64 = 0.4 * SLOW;
+const FAST_DRAWS: u32 = 20;
 
 const THEME_KEY: &str = "ctrl+t";
 
@@ -58,6 +66,8 @@ pub struct Plugin {
     text_cols: usize,
     dirty: bool,
     drawn_at: f64,
+    slow_draws: u32,
+    fast_draws: u32,
 }
 
 impl Plugin {
@@ -104,6 +114,8 @@ impl Plugin {
             text_cols: 0,
             dirty: true,
             drawn_at: 0.0,
+            slow_draws: 0,
+            fast_draws: 0,
         }
     }
 
@@ -150,6 +162,7 @@ impl Plugin {
         lines.join("\n")
     }
 
+    // init keeps the level of detail: the terminal is still as fast or slow.
     pub fn init(&mut self) {
         self.s = State::new(self.s.view);
         self.text_rows = 0;
@@ -158,6 +171,8 @@ impl Plugin {
         self.last_frame = None;
         self.backlog = 0.0;
         self.dirty = true;
+        self.slow_draws = 0;
+        self.fast_draws = 0;
     }
 
     pub fn leave(&mut self) {
@@ -226,6 +241,18 @@ impl Plugin {
 
         if self.text.is_none() || self.dirty && now - self.drawn_at >= DRAW_GAP {
             self.text = Some(self.canvas.draw(&self.s, &self.colors));
+            let took = host.now() - now;
+            self.slow_draws = if took > SLOW { self.slow_draws + 1 } else { 0 };
+            self.fast_draws = if took < FAST { self.fast_draws + 1 } else { 0 };
+            let lod = &mut self.canvas.lod;
+            if self.slow_draws > 1 && *lod < MAX_LOD {
+                *lod += 1;
+                self.slow_draws = 0;
+                self.fast_draws = 0;
+            } else if self.fast_draws > FAST_DRAWS && *lod > 1 {
+                *lod -= 1;
+                self.fast_draws = 0;
+            }
             self.dirty = false;
             self.drawn_at = now;
         }
