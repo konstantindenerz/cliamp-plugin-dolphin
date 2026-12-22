@@ -4,5 +4,6 @@
   "name": "Dolphin",
   "version": "1.0.0",
   "description": "Dolphins leaping to the beat",
-  "visualizer": true
+  "visualizer": true,
+  "events": ["app.start", "playback.state"]
 }
