@@ -1,6 +1,6 @@
 use crate::draw::Canvas;
-use crate::state::{BANDS, State, TICK, View};
-use crate::theme::{self, Colors, THEMES};
+use crate::state::{BANDS, NEVER, State, TICK, View};
+use crate::theme::{self, Colors, THEMES, Theme};
 use cliamp_plugin::Value;
 
 pub const FRAME: f64 = 0.05; // s between two frames, when the clock is no help
@@ -12,9 +12,16 @@ const PAUSE_GAP: f64 = 0.25;
 const PAUSE_STEPS: usize = 10;
 const DRAW_GAP: f64 = 0.04; // cliamp shows 20 frames a second
 
+const THEME_KEY: &str = "ctrl+t";
+
 // What the plugin asks of cliamp. The tests bring their own.
 pub trait Host {
     fn now(&mut self) -> f64; // s
+    fn recall(&mut self, key: &str) -> Value;
+    fn remember(&mut self, key: &str, value: &str);
+    fn forget(&mut self);
+    fn bind(&mut self, key: &str, about: &str) -> Result<(), String>;
+    fn say(&mut self, text: &str);
     fn warn(&mut self, text: &str);
 }
 
@@ -31,6 +38,18 @@ pub struct Plugin {
     pub canvas: Canvas,
     colors: Colors,
 
+    // The theme key saves its pick in the store, together with the theme
+    // the config named at that time. On the next start the pick wins as
+    // long as the config still names the same theme, so whichever changed
+    // last counts.
+    theme: &'static Theme,
+    cfg_theme: String,
+
+    // Time of the last render. Other visualizers may bind the same key, so
+    // it only counts while the dolphins are on screen. leave runs when cliamp
+    // switches to another visualizer and clears it.
+    shown_at: f64,
+
     last_at: Option<f64>,
     last_frame: Option<u64>,
     backlog: f64,         // s of playback not yet run as ticks
@@ -43,21 +62,40 @@ pub struct Plugin {
 
 impl Plugin {
     pub fn new(host: &mut impl Host, config: &Value) -> Plugin {
-        let name = config["theme"].as_str().unwrap_or_default();
-        let theme = theme::find_theme(name).unwrap_or_else(|unknown| {
-            if !unknown.is_empty() {
-                host.warn(&format!(
-                    "unknown theme {unknown}, using {}",
-                    THEMES[0].name
-                ));
+        let cfg_theme = config["theme"].as_str().unwrap_or_default().to_string();
+        let mut theme = &THEMES[0];
+        let saved = host.recall("theme");
+        if let Some(pick) = saved.as_str().and_then(theme::known)
+            && host.recall("config").as_str() == Some(&cfg_theme)
+        {
+            theme = pick;
+        } else {
+            if !saved.is_null() {
+                // Or the pick comes back once the config names the old theme
+                // again.
+                host.forget();
             }
-            &THEMES[0]
-        });
+            match theme::find_theme(&cfg_theme) {
+                Ok(found) => theme = found,
+                Err(unknown) if !unknown.is_empty() => {
+                    host.warn(&format!("unknown theme {unknown}, using {}", theme.name));
+                }
+                Err(_) => {}
+            }
+        }
+
+        if let Err(err) = host.bind(THEME_KEY, "Next theme") {
+            host.warn(&format!("can't bind {THEME_KEY}: {err}"));
+        }
+
         Plugin {
             status: Status::Playing,
             s: State::new(View::START),
             canvas: Canvas::new(),
             colors: theme::apply_theme(theme),
+            theme,
+            cfg_theme,
+            shown_at: NEVER,
             last_at: None,
             last_frame: None,
             backlog: 0.0,
@@ -69,6 +107,49 @@ impl Plugin {
         }
     }
 
+    fn set_theme(&mut self, host: &mut impl Host, theme: &'static Theme) {
+        self.theme = theme;
+        self.colors = theme::apply_theme(theme);
+        self.text = None;
+        host.remember("theme", theme.name);
+        host.remember("config", &self.cfg_theme);
+        host.say(&format!("Dolphin: {}", theme.title));
+    }
+
+    pub fn next_theme(&mut self, host: &mut impl Host) {
+        // A paused player renders every 1.5 s, so one missing frame doesn't
+        // mean the dolphins are gone.
+        if host.now() - self.shown_at > 3.0 {
+            return;
+        }
+        if let Some(i) = THEMES.iter().position(|one| one.name == self.theme.name) {
+            self.set_theme(host, &THEMES[(i + 1) % THEMES.len()]);
+        }
+    }
+
+    // cliamp plugins call dolphin theme [name]. The shell splits "Tokyo Night"
+    // into two arguments.
+    pub fn theme_command(&mut self, host: &mut impl Host, args: &[&str]) -> String {
+        let asked = args.join(" ");
+        if let Ok(theme) = theme::find_theme(&asked) {
+            self.set_theme(host, theme);
+            return theme.title.to_string();
+        }
+        let mut lines = Vec::new();
+        if !asked.chars().all(theme::space) {
+            lines.push(format!("unknown theme: {asked}"));
+        }
+        for known in &THEMES {
+            let mark = if known.name == self.theme.name {
+                "* "
+            } else {
+                "  "
+            };
+            lines.push(format!("{mark}{}", known.title));
+        }
+        lines.join("\n")
+    }
+
     pub fn init(&mut self) {
         self.s = State::new(self.s.view);
         self.text_rows = 0;
@@ -77,6 +158,10 @@ impl Plugin {
         self.last_frame = None;
         self.backlog = 0.0;
         self.dirty = true;
+    }
+
+    pub fn leave(&mut self) {
+        self.shown_at = NEVER;
     }
 
     pub fn render(
@@ -92,6 +177,7 @@ impl Plugin {
         }
 
         let now = host.now();
+        self.shown_at = now;
         if rows != self.text_rows || cols != self.text_cols {
             self.canvas.resize(rows, cols);
             self.s.refit(View::new(rows, cols));

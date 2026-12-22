@@ -4,6 +4,8 @@
   "name": "Dolphin",
   "version": "1.0.0",
   "description": "Dolphins leaping to the beat",
+  "permissions": ["keymap"],
   "visualizer": true,
-  "events": ["app.start", "playback.state"]
+  "events": ["app.start", "playback.state"],
+  "commands": ["theme"]
 }

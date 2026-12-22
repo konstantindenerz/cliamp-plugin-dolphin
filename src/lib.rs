@@ -37,6 +37,26 @@ impl Host for Cliamp {
         }
     }
 
+    fn recall(&mut self, key: &str) -> Value {
+        call("store.get", json!({"key": key})).unwrap_or(Value::Null)
+    }
+
+    fn remember(&mut self, key: &str, value: &str) {
+        let _ = call("store.set", json!({"key": key, "value": value}));
+    }
+
+    fn forget(&mut self) {
+        let _ = call("store.clear", json!({}));
+    }
+
+    fn bind(&mut self, key: &str, about: &str) -> Result<(), String> {
+        call("keymap.bind", json!({"key": key, "description": about})).map(|_| ())
+    }
+
+    fn say(&mut self, text: &str) {
+        let _ = call("ui.message", json!({"text": text}));
+    }
+
     fn warn(&mut self, text: &str) {
         let _ = call("log", json!({"level": "warn", "message": text}));
     }
@@ -53,7 +73,7 @@ fn read_status(player: &Value) -> Option<Status> {
 
 // After a frame that took too long cliamp closes the instance and starts a
 // new one with the next event, without vis.init. So whichever call comes
-// first reads the config.
+// first reads the config and the store and binds the key.
 fn start() -> Plugin {
     let config = call("config", json!({})).unwrap_or(Value::Null);
     let mut dolphin = Plugin::new(&mut Cliamp, &config);
@@ -69,11 +89,23 @@ fn handle(method: &str, params: &Value) -> Reply {
         let dolphin = active.get_or_insert_with(start);
         match method {
             "vis.init" => dolphin.init(),
+            "vis.destroy" => dolphin.leave(),
             "playback.state" => {
                 if let Some(status) = read_status(params) {
                     dolphin.status = status;
                 }
             }
+            // cliamp delivers no key but the one the plugin bound.
+            "key" => dolphin.next_theme(&mut Cliamp),
+            "command.theme" => {
+                let args: Vec<&str> = params
+                    .as_array()
+                    .map(|args| args.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                return Ok(json!(dolphin.theme_command(&mut Cliamp, &args)));
+            }
+            // app.start has nothing to do but start the plugin, which binds
+            // the key.
             _ => {}
         }
         Ok(Value::Null)
