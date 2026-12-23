@@ -1,0 +1,11 @@
+{
+  "intro": "Dolphins that leap to the beat. The theme is optional.",
+  "fields": {
+    "theme": {
+      "default": "sunset",
+      "choices": ["sunset", "night", "lagoon", "tokyo-night", "catppuccin", "gruvbox", "kode"],
+      "help": "The colors of the dolphins, the sky and the sea."
+    }
+  },
+  "next": "Press v in the player until you get to Dolphin."
+}
