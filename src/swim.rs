@@ -184,7 +184,7 @@ impl State {
         let old = std::mem::replace(&mut self.view, view);
         for d in &mut self.pod {
             let away = (d.x - old.slot(d.i)) * view.width / old.width;
-            let x = (view.slot(d.i) + away).clamp(LEN * 0.6, view.width - 6.0);
+            let x = view.keep(view.slot(d.i) + away, LEN);
             let lowest = view.floor - 4.0 - 0.1 * d.len();
             d.trail.shift(x - d.x, f64::min(0.0, lowest - d.y));
             d.x = x;
@@ -210,7 +210,7 @@ impl State {
 
     // Its speed on the panel, towards its place.
     fn steer(&self, pod: &mut [Dolphin], i: usize, home: f64) {
-        let slot = (home + pod[i].bias).clamp(pod[i].len() * 0.6, self.view.width - 6.0);
+        let slot = self.view.keep(home + pod[i].bias, pod[i].len());
         let d = &pod[i];
         // Two side by side at about the same depth give way to each other, or
         // their outlines tangle.

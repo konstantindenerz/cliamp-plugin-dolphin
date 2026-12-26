@@ -1,6 +1,6 @@
 // The tests run the plugin natively against a fake of cliamp.
 use crate::plugin::{Host, Plugin, Status};
-use crate::state::BANDS;
+use crate::state::{BANDS, Mode};
 use Status::Paused;
 use cliamp_plugin::{Value, json};
 use std::collections::HashMap;
@@ -9,6 +9,7 @@ use std::path::Path;
 
 mod music;
 mod plugin;
+mod swim;
 mod theme;
 
 pub const TICK: f64 = 0.05; // seconds per cliamp tick
@@ -94,6 +95,17 @@ pub fn start(config: Value, store: HashMap<String, Value>, taken: &[&str]) -> Ha
     }
 }
 
+// A dolphin as the tests see it, in units.
+#[derive(Clone, Copy, Debug)]
+pub struct Swimmer {
+    pub x: f64,
+    pub y: f64,
+    pub heading: f64,
+    pub mode: Mode,
+    pub flip: bool,
+    pub size: f64,
+}
+
 impl Harness {
     pub fn draw(&mut self, bands: [f64; BANDS], rows: usize, cols: usize) -> String {
         self.plugin
@@ -141,6 +153,19 @@ impl Harness {
     // leave is what cliamp does when it switches to another visualizer.
     pub fn leave(&mut self) {
         self.plugin.leave();
+    }
+
+    pub fn pod(&self) -> Vec<Swimmer> {
+        let pod = self.plugin.s.pod.iter();
+        pod.map(|d| Swimmer {
+            x: d.x,
+            y: d.y,
+            heading: d.heading,
+            mode: d.mode,
+            flip: d.flip,
+            size: d.size,
+        })
+        .collect()
     }
 
     // warm_up plays three seconds of music.
@@ -200,7 +225,9 @@ pub fn song(parts: &[(f64, f64)]) -> Vec<[f64; BANDS]> {
     out
 }
 
-// The track most tests play: a groove, a quiet break, then a drop.
+// The track most tests play: a groove, a quiet break, then the drop at 28 s.
+pub const DROP_SEC: f64 = 28.0;
+
 pub fn with_drop(after: f64) -> Vec<[f64; BANDS]> {
     song(&[(20.0, 1.0), (8.0, 0.3), (after, 1.0)])
 }
@@ -281,4 +308,54 @@ pub fn check_frame(out: &str, rows: usize, cols: usize) {
             );
         }
     }
+}
+
+pub type Rgb = [u8; 3];
+
+// One character of a frame as a terminal shows it.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Cell {
+    pub dots: u8,
+    pub fg: Rgb,
+    pub bg: Rgb,
+}
+
+// parse reads a frame the way a terminal would, on a background of ground.
+pub fn parse(out: &str, rows: usize, cols: usize, ground: Rgb) -> Vec<Vec<Cell>> {
+    const TEXT: Rgb = [0xc0, 0xca, 0xf5];
+    let mut grid = vec![vec![Cell::default(); cols]; rows];
+    let (mut fg, mut bg) = (TEXT, ground);
+    let (mut x, mut y) = (0, 0);
+    let mut rest = out;
+    while let Some(cell) = rest.chars().next() {
+        if let Some(code) = rest.strip_prefix("\x1b[") {
+            let (args, behind) = code.split_once('m').unwrap();
+            rest = behind;
+            let args: Vec<usize> = args
+                .split(';')
+                .map(|field| field.parse().unwrap_or(0))
+                .collect();
+            match args[..] {
+                [0] => (fg, bg) = (TEXT, ground),
+                [38, 2, r, g, b] => fg = [r as u8, g as u8, b as u8],
+                [48, 2, r, g, b] => bg = [r as u8, g as u8, b as u8],
+                _ => panic!("the color code {args:?} in the frame"),
+            }
+            continue;
+        }
+        rest = &rest[cell.len_utf8()..];
+        if cell == '\n' {
+            (x, y) = (0, y + 1);
+            continue;
+        }
+        if y < rows && x < cols {
+            grid[y][x] = Cell {
+                dots: (cell as u32 - 0x2800) as u8,
+                fg,
+                bg,
+            };
+        }
+        x += 1;
+    }
+    grid
 }

@@ -87,6 +87,12 @@ impl View {
         }
     }
 
+    // Keeps the head of a dolphin of length len on the panel. A tiny one has
+    // no room for both ends.
+    pub fn keep(&self, x: f64, len: f64) -> f64 {
+        x.min(self.width - 6.0).max(len * 0.6)
+    }
+
     // Where the head of dolphin i swims. They overlap a bit, and the pod
     // stays together on a wide panel.
     pub fn slot(&self, i: usize) -> f64 {
