@@ -144,6 +144,7 @@ pub struct Dolphin {
     pub leap: Leap,
     pub breach_at: f64, // when it should break the surface
     pub flip: bool,     // with a somersault
+    pub curl: f64,      // how far its body follows the loop of that, 0..1
     pub rise_at: f64,
     pub rise_t: f64,
     pub y0: f64, // where it began to rise
@@ -189,6 +190,7 @@ impl Dolphin {
             leap: Leap::Hop,
             breach_at: 0.0,
             flip: false,
+            curl: 0.0,
             rise_at: 0.0,
             rise_t: 0.0,
             y0: 0.0,

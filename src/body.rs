@@ -3,8 +3,10 @@ use std::f64::consts::{PI, TAU};
 
 const TRAIL: usize = 160; // ticks of the path of the head that are kept
 pub const NODES: usize = 17; // joints of the spine
-const MID: usize = NODES / 2;
-const BEND: f64 = 0.7; // rad the body bends against its middle at most
+const BEND: f64 = 0.7; // rad a body of size 1 bends from end to end at most
+// The share of its length a body looks back along the path for its shape. The
+// further, the longer a large one stays bent after a leap.
+const REACH: f64 = 0.8;
 
 pub type Point = [f64; 2];
 
@@ -37,8 +39,8 @@ impl Trail {
     }
 
     // Walks back from the head and puts a point every step units into out,
-    // the head first. Returns how many there are and the end of the path.
-    fn walk(&self, step: f64, out: &mut [Point]) -> (usize, Point) {
+    // the head first. Returns how many there are.
+    fn walk(&self, step: f64, out: &mut [Point]) -> usize {
         let mut p = self.at[self.head];
         out[0] = p;
         let (mut n, mut need, mut walked) = (1, step, 0.0);
@@ -58,17 +60,33 @@ impl Trail {
             walked += dl;
             p = q;
         }
-        (n, p)
+        n
     }
+}
 
-    // Where the head was dist units back.
-    pub fn back(&self, dist: f64) -> Point {
-        let mut out = [[0.0; 2]; 2];
-        match self.walk(dist, &mut out) {
-            (2, _) => out[1],
-            (_, end) => end,
-        }
+// How a bend spreads over the spine, -0.5 at the head to 0.5 at the flukes:
+// a dolphin is stiff up to the fin and bends most behind it.
+fn spread(k: usize) -> f64 {
+    let v = (k - 1) as f64 / (NODES - 2) as f64;
+    0.6 * v + 0.4 * v * v - 0.5
+}
+
+// Turns the angles along the path into one even arc: a body doesn't take on
+// every kink of its path. The arc is the one closest to the path, and flat
+// enough for a body of that size.
+fn arc(path: &[f64; NODES], size: f64) -> [f64; NODES] {
+    let n = (NODES - 1) as f64;
+    let middle = path[1..].iter().sum::<f64>() / n;
+    let center = (1..NODES).map(spread).sum::<f64>() / n;
+    let (mut turn, mut norm) = (0.0, 0.0);
+    for (k, a) in path.iter().enumerate().skip(1) {
+        let at = spread(k) - center;
+        turn += at * (a - middle);
+        norm += at * at;
     }
+    let most = BEND / size.sqrt();
+    let bend = most * libm::tanh(turn / norm / most);
+    std::array::from_fn(|k| middle + bend * (spread(k.max(1)) - center))
 }
 
 // The spine of a dolphin on the panel, from the beak to the flukes. ang[k]
@@ -84,7 +102,8 @@ impl Spine {
     pub fn new(d: &Dolphin, vis: f64) -> Spine {
         let seg = d.len() / (NODES - 1) as f64;
         let mut at = [[0.0; 2]; NODES];
-        let (n, _) = d.trail.walk(seg, &mut at);
+        let reach = REACH + (1.0 - REACH) * d.curl;
+        let n = d.trail.walk(seg * reach, &mut at);
         // The path ran out: go on straight.
         for k in n..NODES {
             let from = if k > 1 {
@@ -110,21 +129,10 @@ impl Spine {
                 a
             };
         }
-        // At the top of a high leap the path turns tighter than a body
-        // bends, and the head would fold over. So the turn of each part
-        // against the middle is scaled down to at most BEND either way, and
-        // it tips over about its middle like a leaping dolphin. A somersault
-        // keeps the curl.
-        if !d.flip {
-            let mid = ang[MID];
-            let most = ang[1..]
-                .iter()
-                .fold(0.0, |most, a| f64::max(most, (a - mid).abs()));
-            if most > BEND {
-                for a in &mut ang[1..] {
-                    *a = mid + (*a - mid) * BEND / most;
-                }
-            }
+        // Only a somersault curls up along its path.
+        let arc = arc(&ang, d.size);
+        for (a, even) in ang.iter_mut().zip(arc) {
+            *a = even + (*a - even) * d.curl;
         }
         // The stroke of the flukes turns the joints a little, so the body
         // keeps its length.

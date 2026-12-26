@@ -1,4 +1,4 @@
-use crate::body::Trail;
+use crate::body::{NODES, Spine, Trail};
 use crate::state::{
     ACROBAT, BANDS, Cue, Dolphin, GRID_STEP, HORIZON, LARGE, LEN, Leap, Mode, POD, Part, Ripple,
     SILENCE_STOP, State, TICK, V_VIS, View, ease, hash, per_tick,
@@ -322,8 +322,8 @@ impl State {
 
     // Where its flukes are in the world.
     fn flukes(&self, d: &Dolphin) -> [f64; 2] {
-        let [x, y] = d.trail.back(d.len());
-        [x - self.vis - d.ahead + self.cam, y]
+        let [x, y] = Spine::new(d, self.vis).at[NODES - 1];
+        [x + self.cam, y]
     }
 
     // A leap rises and falls fast against the water passing by, so its path
@@ -445,6 +445,8 @@ impl State {
 
         self.run_ahead(d);
         d.heading = libm::atan2(d.vy, self.vis_v + d.ahead_v + d.vx);
+        let looping = d.flip && d.mode == Mode::Air;
+        d.curl += (f64::from(looping) - d.curl) * ease(0.12);
         let [x, y] = self.head(d);
         d.trail.push(x, y);
         self.spray(d);

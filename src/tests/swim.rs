@@ -1,6 +1,7 @@
 use super::{
     DROP_SEC, GROOVE, Harness, TICK, check_frame, load, music, parse, recording, song, with_drop,
 };
+use crate::body::{NODES, Spine};
 use crate::plugin::Status::{Paused, Playing, Stopped};
 use crate::state::{BANDS, GRID_STEP, LARGE, LEN, Mode};
 use cliamp_plugin::Value;
@@ -181,6 +182,56 @@ fn moves_smoothly() {
         }
         last = pod;
     });
+}
+
+// A body bends in one even arc, less the larger it is, and doesn't snap from
+// one shape to the next. The large one is nearly straight soon after a leap.
+#[test]
+fn bends_like_a_body() {
+    for name in ["house", "rock", "dnb", "lofi", "nodrums"] {
+        let r = recording(name);
+        let mut h = load(Value::Null);
+        let mut last: Vec<Option<[f64; NODES]>> = vec![None; h.pod().len()];
+        let mut landed = 0.0;
+        for i in 0..1200 {
+            let sec = i as f64 * TICK;
+            h.tick(r.bands[i % r.bands.len()], 40, 140, TICK);
+            let s = &mut h.plugin.s;
+            for d in &mut s.pod {
+                let amp = std::mem::replace(&mut d.amp, 0.0); // without the stroke
+                let ang = Spine::new(d, s.vis).ang;
+                d.amp = amp;
+                let was = last[d.i].take();
+                if d.curl > 0.01 {
+                    continue;
+                }
+                let bend = (ang[NODES - 1] - ang[1]).abs();
+                let kink = ang.windows(2).map(|a| (a[1] - a[0]).abs());
+                let kink = kink.fold(0.0, f64::max);
+                let whole = 0.75 / d.size.sqrt();
+                let at = format!("{name}, {sec:.2} s, dolphin {} {:?}", d.i, d.mode);
+                assert!(bend <= whole, "{at}: bends {bend:.2} rad");
+                assert!(kink <= 0.13 * whole, "{at}: a joint bends {kink:.2} rad");
+                let shape = ang.map(|a| a - ang[NODES / 2]);
+                if let Some(was) = was {
+                    let moved = shape.iter().zip(was).map(|(a, b)| (a - b).abs());
+                    let moved = moved.fold(0.0, f64::max);
+                    assert!(moved <= 0.3, "{at}: snaps by {moved:.2} rad in a frame");
+                }
+                last[d.i] = Some(shape);
+                if d.size >= LARGE {
+                    if d.mode != Mode::Swim {
+                        landed = sec;
+                    }
+                    assert!(
+                        sec - landed < 2.5 || bend < 0.4,
+                        "{at}: still bent {bend:.2} rad {:.2} s after a leap",
+                        sec - landed
+                    );
+                }
+            }
+        }
+    }
 }
 
 // On a drop the whole pod leaps within 4 s, and one of them turns a
