@@ -1,0 +1,16 @@
+groove 80x7: 79578d687b95fb51
+groove 60x12: 20d3d4a56c838b6f
+groove 140x40: 6c46783abf0c1712
+drop 80x7: 79a38fd77d4ff39e
+drop 60x12: cf0dfa4581ed6634
+drop 140x40: e047cdaad625cfca
+breaks 80x7: 8b9b9dc7083a65d0
+breaks 60x12: 40714961ac8926c2
+breaks 140x40: 3748d355b907a588
+theme sunset 90x20: 0fa429e169432ae4
+theme night 90x20: 4341e25e49f51fe5
+theme lagoon 90x20: 24ab369e7db59553
+theme tokyonight 90x20: 6d9b6cc0c42a5cf5
+theme catppuccin 90x20: be9d1e10ce5a164c
+theme gruvbox 90x20: 0d368776a7046645
+theme kode 90x20: 639b7deb058f465c
