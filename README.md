@@ -1,16 +1,24 @@
 # cliamp-plugin-dolphin
 
-A music visualizer plugin for [cliamp](https://github.com/bjarneo/cliamp): a pod of dolphins at the water line, like the dolphin screens of old car stereos. It is drawn with Braille dots, sky and sea are a background tint behind them.
+A music visualizer for [cliamp](https://github.com/bjarneo/cliamp): dolphins that leap to the beat, like on the screens of old car stereos, drawn with Braille dots.
 
-The camera travels along the water line past clouds, islands with palms, a striped sunset sun and a neon grid on the floor of the sea. Three dolphins of different size swim at different depths; their bodies follow the path of their heads, so they arch through a leap by themselves.
+## Features
 
-- The flukes beat on the beat, and faster music moves everything faster.
-- Every fourth beat the next dolphin leaps, timed to break the surface on the beat.
-- Every beat pushes the camera and brings the grid one line closer; the water line heaves.
-- Snares light up the spray and the far edge of the grid, hi-hats the glitter under the sun.
-- The water line follows the spectrum, and the reflection of the sun is a car stereo equalizer.
-- In a break the pod dives and glides; when the music builds up again they hop on every beat.
-- On a drop all of them leap, the middle one turns a somersault, and the scene turns to the drop color.
+- Three dolphins take turns leaping, one every four beats
+- The camera moves with every beat
+- A snare lights up the spray
+- The water line follows the spectrum
+- In a break they dive
+- On a drop they all leap, one with a somersault
+- 7 themes
+
+## Requirements
+
+- cliamp 3 or newer
+- A font with Braille characters
+- A terminal with true color
+
+The last Lua version for older cliamps is commit `1b5aa73`.
 
 ## Install
 
@@ -18,109 +26,49 @@ The camera travels along the water line past clouds, islands with palms, a strip
 cliamp plugins install konstantindenerz/cliamp-plugin-dolphin
 ```
 
-Start cliamp and press `v` until you get to `Dolphin`, or pick it with `Ctrl+V`. `V` toggles full screen. To start with it, set `visualizer = "Dolphin"` in `config.toml`.
+This downloads the prebuilt `dolphin.wasm`, no Rust needed. Remove it with `cliamp plugins remove dolphin`.
 
-To uninstall:
+## Usage
 
-```sh
-cliamp plugins remove dolphin
-```
+| Key      | Action                       |
+| -------- | ---------------------------- |
+| `v`      | Next visualizer              |
+| `Ctrl+V` | Pick a visualizer            |
+| `V`      | Full screen                  |
+| `Ctrl+T` | Next theme, while it's shown |
+
+Press `v` until you get to `Dolphin`. It looks best in full screen. To start with it, set `visualizer = "Dolphin"` in `~/.config/cliamp/config.toml`.
+
+`Ctrl+T` needs the `keymap` permission, which cliamp asks you about on install. It's the only one the plugin uses.
 
 ## Themes
 
-`Ctrl+T` switches to the next theme. The status bar shows its name and the choice is remembered. The key also shows up in the `Ctrl+K` list. It only works while the dolphins are on screen, so other visualizers can use the same key.
+| `sunset` | `night` | `lagoon` |
+| --- | --- | --- |
+| ![sunset](assets/themes/sunset.png) | ![night](assets/themes/night.png) | ![lagoon](assets/themes/lagoon.png) |
+| **`tokyo-night`** | **`catppuccin`** | **`gruvbox`** |
+| ![tokyo-night](assets/themes/tokyonight.png) | ![catppuccin](assets/themes/catppuccin.png) | ![gruvbox](assets/themes/gruvbox.png) |
+| **`kode`** | | |
+| ![kode](assets/themes/kode.png) | | |
 
-| Theme         |                                                  |
-| ------------- | ------------------------------------------------ |
-| `sunset`      | violet sky, orange horizon, striped sun          |
-| `night`       | dark blue, a moon and stars                      |
-| `lagoon`      | bright blue sky, turquoise water, a plain sun    |
-| `tokyonight`  | Tokyo Night                                      |
-| `catppuccin`  | Catppuccin Mocha                                 |
-| `gruvbox`     | Gruvbox dark                                     |
-| `kode`        | black, violet and green                          |
-
-`sunset` is the default. You can also set the theme in `~/.config/cliamp/config.toml`:
+`sunset` is the default. Switch with `Ctrl+T`, run `cliamp setup dolphin`, or edit `~/.config/cliamp/config.toml`:
 
 ```toml
 [plugins.dolphin]
 theme = "night"
 ```
 
-Spelling is flexible: `Tokyo Night`, `tokyo_night` and `tokyonight` all work, as do `catppuccin-mocha` and `gruvbox-dark`. An unknown name gives you the default theme and a warning in `~/.config/cliamp/plugins.log`. Between the key and the config, whichever you changed last wins.
+## Building
 
-From a shell, `cliamp plugins call Dolphin theme night` switches the theme in the running player. Without a name it lists the themes.
-
-The key needs the `keymap` permission, which `cliamp plugins install` and `cliamp plugins trust` show you. It is the only permission the plugin asks for.
-
-## Configuration
-
-Nothing is required. These are the optional keys with their defaults:
-
-```toml
-[plugins.dolphin]
-theme = "sunset"
-# Key that switches the theme, "off" for none.
-theme_key = "ctrl+t"
-# Delay the reaction by this much if the dolphins are ahead of the sound.
-delay_ms = 0
-# How strongly the beat shows: 0 is off, 2 is double.
-pulse = 1
-```
-
-To build your own theme, override any of these colors. The values here are the ones of `sunset`:
-
-```toml
-[plugins.dolphin]
-sky = "#1e0b45"     # top of the sky
-horizon = "#ff7a59" # sky at the horizon
-sun = "#ffd36b"     # top of the sun
-sun2 = "#ff4f8b"    # bottom of the sun
-sea = "#3b1f73"     # water at the surface
-deep = "#060c24"    # water at the bottom
-dolphin = "#9fb6dd" # the dolphins
-belly = "#eef3ff"   # their bellies
-foam = "#c9f6ff"    # the water line, spray and bubbles
-hot = "#ffffff"     # flashes
-drop = "#62f7ff"    # the drop color
-grid = "#ff4fd8"    # the neon grid on the floor of the sea
-back = "#0a0612"    # terminal background
-```
-
-Set `back` to your terminal background. Sky and sea are background colors somewhere between it and their own color, and faint dots fade into it. The colors need a terminal with 24-bit color. The `#` of a color may be left out.
-
-## Notes
-
-- The beat detection is the one of [Jellyfish](https://github.com/konstantindenerz/cliamp-plugin-jellyfish) and [Hack the Gibson](https://github.com/konstantindenerz/cliamp-plugin-hack-the-gibson). The tempo is folded into 85 to 170 BPM, or 55 to 110 BPM for calm music, so drum and bass at 174 BPM shows as 87. Where half the beat repeats about as well as the beat, the scene still moves on every beat. Under a loud, steady bass like the 808s of trap and phonk, the kicks help to find where the beat is, and the tempo holds through a break.
-- Drum detection works best with a cliamp that hands plugins the audio as it plays ([bjarneo/cliamp#738](https://github.com/bjarneo/cliamp/pull/738)). With an older one the reactions come early; `delay_ms = 175` lines them up.
-- Your terminal font needs the Braille block (U+2800 to U+28FF).
-- cliamp draws a plugin 20 times a second and gives it 50 ms per frame. A full-screen frame takes about 23 ms at 300x90 on an Apple M-series CPU, 9 ms at 110x34. If frames get slower than 35 ms, the plugin draws less detail to keep up and brings it back once there is room again. The sun always stays.
-- A flat panel zooms in on the water line, a tall one shows the whole sky. It looks best in full screen. When the panel changes size, every dolphin keeps its place.
-- When playback is paused everything slows down to a stop within a second, and the picture stands still until you play on.
-
-## Development
+You need Rust and the cliamp 3 CLI.
 
 ```sh
-cp dolphin.lua ~/.config/cliamp/plugins/
-cliamp plugins trust dolphin
+cargo test
+make check     # tests, build dolphin.wasm, run it in the cliamp test host
+make install
 ```
 
-cliamp loads plugins on startup and wants the trust step again after every edit. Errors end up in `~/.config/cliamp/plugins.log`.
-
-The tests run the plugin in gopher-lua, the Lua VM cliamp uses, against a fake of the cliamp API:
-
-```sh
-cd test && go test ./...
-```
-
-`go test -short` skips the time budget of a full-screen frame. `test/testdata/bands` contains what cliamp's spectrum analysis makes of synthetic drum tracks; the tests check that the plugin finds the tempo in them.
-
-To look at the picture without cliamp:
-
-```sh
-go test -run TestShots -shots=/tmp/shots   # frames at several sizes as PNGs
-go test -bench FullScreen                  # time of a full-screen frame
-```
+Errors go to `~/.config/cliamp/plugins.log`.
 
 ## License
 
