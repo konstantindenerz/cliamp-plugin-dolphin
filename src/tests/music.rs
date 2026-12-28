@@ -139,3 +139,46 @@ fn reads_the_tempo_early() {
         assert!((bpm / r.bpm - 1.0).abs() < 0.07, "{name}: {bpm:.0} BPM");
     }
 }
+
+// A loud master holds the low bands at the top. The beat stays all the same.
+#[test]
+fn keeps_the_beat_in_loud_music() {
+    for (name, up) in [("house", 0.4), ("rock", 0.3), ("dnb", 0.2)] {
+        let r = recording(name);
+        let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+        let mut h = load(Value::Null);
+        for i in 0..(60.0 / TICK) as usize {
+            let mut bands = r.bands[i % r.bands.len()];
+            for (k, band) in bands.iter_mut().enumerate() {
+                let low = if k < 4 { 0.2 } else { 0.0 };
+                *band = f64::min(1.0, 0.6 * *band + up + low + 0.2 * noise.next());
+            }
+            h.tick(bands, 24, 80, TICK);
+            let at = i as f64 * TICK;
+            assert!(
+                at < 10.0 || h.plugin.s.locked(),
+                "{name}: no beat at {at:.1} s"
+            );
+        }
+    }
+}
+
+// Pads after a track with drums: the beat ends.
+#[test]
+fn lets_go_of_the_beat() {
+    let r = recording("house");
+    let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+    let mut h = load(Value::Null);
+    for i in 0..(30.0 / TICK) as usize {
+        h.tick(r.bands[i % r.bands.len()], 24, 80, TICK);
+    }
+    for i in 0..(30.0 / TICK) as usize {
+        let sec = i as f64 * TICK;
+        let bands = std::array::from_fn(|k| {
+            let q = k as f64;
+            0.5 + 0.1 * libm::sin(sec * (0.37 + 0.11 * q) + q) + 0.02 * noise.next()
+        });
+        h.tick(bands, 24, 80, TICK);
+    }
+    assert!(!h.plugin.s.locked());
+}

@@ -16,6 +16,10 @@ const MUFFLED: f64 = 0.045;
 const BRIGHT: f64 = 0.06;
 const FOLD_SLACK: f64 = 1.08; // how far outside the octave the beat may get before it is refolded
 const SALIENT: f64 = 1.5; // best score against the mean, to count as a beat
+// Loud music clips the bands and blurs the beat. While drums are heard, at
+// most DRUMS s ago, a beat takes less to stay.
+const STILL_SALIENT: f64 = 1.2;
+const DRUMS: f64 = 1.5;
 const SAME: f64 = 0.06; // periods this close are the same tempo
 // A tempo that fits this much better takes over after this many checks, and
 // one that fits a bit better if it lasts longer.
@@ -216,7 +220,13 @@ impl State {
                 }
             }
         }
-        if best <= 0.0 || best * (SCORES as f64) < SALIENT * total {
+        let drums = self.clock - f64::max(self.kick_at, self.snare_at) < DRUMS;
+        let need = if self.confidence > 0.0 && drums {
+            STILL_SALIENT
+        } else {
+            SALIENT
+        };
+        if best <= 0.0 || best * (SCORES as f64) < need * total {
             self.confidence = f64::max(0.0, self.confidence - CONF_STEP / 2.0);
             return;
         }
