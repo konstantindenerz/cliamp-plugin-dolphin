@@ -2,6 +2,8 @@
 
 A music visualizer for [cliamp](https://github.com/bjarneo/cliamp): dolphins that leap to the beat, like on the screens of old car stereos, drawn with Braille dots.
 
+https://github.com/user-attachments/assets/2e8a002d-7529-4f58-b3ec-1977b25a10d8
+
 ## Features
 
 - Three dolphins take turns leaping, one every four beats
