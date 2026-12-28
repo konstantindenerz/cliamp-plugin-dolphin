@@ -23,6 +23,8 @@ const MARGIN: f64 = 1.3;
 const RIVAL_WINS: u32 = 3;
 const SWAY: f64 = 1.05;
 const SWAY_WINS: u32 = 6;
+const YOUNG: f64 = 6.0; // s of a track in which a better tempo takes over at once
+const KICKS: f64 = 0.25; // weight of the kicks against the rises of all bands
 const HOLD: f64 = 0.35; // below this share of its usual score the tempo holds
 const CONF_STEP: f64 = 0.25;
 // Autocorrelation at half the beat against the beat from which the music
@@ -58,6 +60,28 @@ fn top_near(acf: &[f64], lag: f64) -> f64 {
         }
     }
     best
+}
+
+// A history of rises, oldest first, without its mean, and its power. cliamp
+// analyzes the audio every other tick, so a rise shows up a tick early or
+// late. Without smoothing those don't correlate.
+fn smooth(history: &[f64; FLUX_LEN], oldest: usize) -> ([f64; FLUX_LEN], f64) {
+    let mut raw = [0.0; FLUX_LEN + 2 * PAD];
+    let mut mean = 0.0;
+    for i in 0..FLUX_LEN {
+        raw[PAD + i] = history[(oldest + i) % FLUX_LEN];
+        mean += raw[PAD + i] / FLUX_LEN as f64;
+    }
+    let mut wave = [0.0; FLUX_LEN];
+    let mut power = 0.0;
+    for i in 0..FLUX_LEN {
+        let v =
+            (raw[i] + 2.0 * raw[i + 1] + 3.0 * raw[i + 2] + 2.0 * raw[i + 3] + raw[i + 4]) / 9.0;
+        let v = f64::max(0.0, v - mean);
+        wave[i] = v;
+        power += v * v;
+    }
+    (wave, power)
 }
 
 // Offset of the top of a peak from its middle sample, -0.5..0.5.
@@ -157,23 +181,16 @@ impl State {
     // breakbeat has its kicks off the beat. The beat is the lag at which the
     // flux repeats, at its multiples too.
     pub(crate) fn estimate_tempo(&mut self) {
-        // cliamp analyzes the audio every other tick, so a rise shows up a
-        // tick early or late. Without smoothing those don't correlate.
         let oldest = self.flux_head + 1;
-        let mut raw = [0.0; FLUX_LEN + 2 * PAD];
-        let mut mean = 0.0;
-        for i in 0..FLUX_LEN {
-            raw[PAD + i] = self.flux[(oldest + i) % FLUX_LEN];
-            mean += raw[PAD + i] / FLUX_LEN as f64;
-        }
-        let mut wave = [0.0; FLUX_LEN];
-        let mut power = 0.0;
-        for i in 0..FLUX_LEN {
-            let v = (raw[i] + 2.0 * raw[i + 1] + 3.0 * raw[i + 2] + 2.0 * raw[i + 3] + raw[i + 4])
-                / 9.0;
-            let v = f64::max(0.0, v - mean);
-            wave[i] = v;
-            power += v * v;
+        let (flux, power) = smooth(&self.flux, oldest);
+        let mut wave = flux;
+        // A busy bass line drowns the kicks in the flux of all bands.
+        let (kicks, kick_power) = smooth(&self.kflux, oldest);
+        if power > 1e-6 && kick_power > 1e-6 {
+            let gain = KICKS * (power / kick_power).sqrt();
+            for (v, kick) in wave.iter_mut().zip(kicks) {
+                *v += gain * kick;
+            }
         }
         let mut acf = [0.0; ACF_MAX + 1];
         let mut scores = [0.0; SCORES];
@@ -238,7 +255,14 @@ impl State {
             period /= 2.0;
         }
 
-        if self.beat == 0.0 || (period - self.beat).abs() < SAME * self.beat {
+        let same = (period - self.beat).abs() < SAME * self.beat;
+        if self.beat > 0.0 && !same && self.heard < YOUNG {
+            // The first guesses are often wrong, so don't defend them.
+            self.beat = period;
+            self.confidence = CONF_STEP;
+            self.rival_count = 0;
+            self.slow_count = 0;
+        } else if self.beat == 0.0 || same {
             self.beat = if self.beat == 0.0 {
                 period
             } else {
@@ -273,7 +297,7 @@ impl State {
         for t in 0..FLUX_LEN {
             let ago = (FLUX_LEN - 1 - t) as f64;
             let part = (ago.rem_euclid(ticks) / ticks * PHASES as f64) as usize % PHASES;
-            phases[part] += wave[t];
+            phases[part] += flux[t];
             let k = self.kflux[(oldest + t) % FLUX_LEN];
             kicks[part] += k * k;
         }

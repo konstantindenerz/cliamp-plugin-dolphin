@@ -8,6 +8,7 @@ use std::f64::consts::{PI, TAU};
 const MAX_PARTS: usize = 500;
 const CRUISE: f64 = 24.0; // units/s of the camera at 124 BPM
 const SHALLOW: f64 = 9.0; // depth it comes up to before a leap
+const QUICKEST: f64 = 0.75; // s in the air; in less a small body snaps around
 const TAIL_AT_BEAT: f64 = 1.3; // phase of the stroke on a beat: flukes level, fastest
 
 impl Leap {
@@ -114,12 +115,25 @@ impl State {
         });
     }
 
+    // Fast music raises the top speed of a leap, or it would take more beats
+    // the faster the music gets. pace is too slow for the first leaps.
+    fn rush(&self) -> f64 {
+        if self.beat <= 0.0 {
+            return 1.0;
+        }
+        let tempo = 60.0 / self.beat_len() / 124.0;
+        (1.0 + 4.0 * (tempo - 0.9)).clamp(1.0, 2.1)
+    }
+
     // Air time, speed at the surface and gravity of a leap. The air time is
     // a whole number of beats, so it lands on a beat, and the speed stays
     // below most.
     fn plan(&self, (height, most): (f64, f64)) -> (f64, f64, f64) {
         let beat = self.period();
-        let t = beat * f64::max(1.0, (4.0 * height / most / beat - 0.05).ceil());
+        let beats = |t: f64| f64::max(1.0, (t / beat - 0.05).ceil());
+        let usual = 4.0 * height / most;
+        let quick = f64::max(usual / self.rush(), QUICKEST);
+        let t = beat * f64::min(beats(usual), beats(quick));
         (t, 4.0 * height / t, 8.0 * height / (t * t))
     }
 

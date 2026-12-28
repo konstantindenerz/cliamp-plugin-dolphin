@@ -1,4 +1,5 @@
 use super::{TICK, load, recording};
+use crate::plugin::Status;
 use crate::state::BANDS;
 use cliamp_plugin::Value;
 use std::f64::consts::SQRT_2;
@@ -119,5 +120,22 @@ fn moves_on_the_beat() {
             least >= 0.7 * want && most <= 1.3 * want,
             "{name}, dense {thick}: pushes {least:.2} to {most:.2} s apart, want {want:.2} s"
         );
+    }
+}
+
+// cliamp still says stopped at the first frame, so the first kick is missing.
+#[test]
+fn reads_the_tempo_early() {
+    for name in ["house", "techno", "rock", "hats"] {
+        let r = recording(name);
+        let mut h = load(Value::Null);
+        h.status(Status::Stopped);
+        h.tick([0.0; BANDS], 24, 80, TICK);
+        h.status(Status::Playing);
+        for bands in &r.bands[..60] {
+            h.tick(*bands, 24, 80, TICK);
+        }
+        let bpm = 60.0 / h.plugin.s.beat;
+        assert!((bpm / r.bpm - 1.0).abs() < 0.07, "{name}: {bpm:.0} BPM");
     }
 }
